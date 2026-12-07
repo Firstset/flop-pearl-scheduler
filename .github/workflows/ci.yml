@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: Test
+        run: make test
+      - name: Build static Linux binaries
+        run: make linux
+      - name: Check the example config
+        run: ./dist/flop-pearl-scheduler-linux-amd64 -check-config -config config.example.yaml
+      - name: Shell syntax
+        run: bash -n deploy/script/run.sh
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t flop-pearl-scheduler:ci .
+      - name: Check the example config in the image
+        run: docker run --rm -v "$PWD/config.example.yaml:/config.yaml:ro" --entrypoint /usr/local/bin/flop-pearl-scheduler flop-pearl-scheduler:ci -check-config -config /config.yaml
