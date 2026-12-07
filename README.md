@@ -2,22 +2,13 @@
 
 Mine Pearl on the GPU of a FLOP miner while FLOP is idle, without putting FLOP at risk.
 
-A FLOP miner keeps a model loaded on its GPU and waits for sessions. Between sessions the GPU does nothing. The scheduler gives that idle time to a Pearl miner and takes it back the moment FLOP has work: it sits between the FLOP worker and its inference backend, so it sees every GPU request before the backend does.
+A FLOP miner keeps a model loaded on its GPU and waits for sessions. Between sessions the GPU does nothing. The scheduler gives that idle time to a Pearl miner and takes it back when FLOP has work. It sits between the FLOP worker and its inference backend, so it sees every GPU request before the backend does.
 
-```
-                        ┌──────────────────────────────┐
- FLOP worker ─ HTTP ──▶ │     flop-pearl-scheduler     │ ─ HTTP ──▶ FLOP backend (model on the GPU)
- (OPENAI_BASE_URL)      │  admission proxy + safety    │
-                        └──────────────┬───────────────┘
-                                       │ Docker: start, freeze, thaw, kill
-                                       ▼
-                                 Pearl miner container (same GPU)
-```
+![Architecture: the scheduler sits between the FLOP worker and the FLOP backend, and controls the Pearl miner container on the same GPU](docs/images/architecture.svg)
 
-- **FLOP always wins.** Before a FLOP request is forwarded, Pearl is frozen (`throttle`) or killed and verified off the GPU (`kill`). The scheduler never stops, restarts or unloads anything of FLOP's.
-- **Unknown is unsafe.** If the state of FLOP, Docker or the GPU cannot be established, Pearl is stopped and not restarted.
-- **Unattended.** A state machine with a dry-run mode, a kill switch, Prometheus metrics and a Grafana dashboard. It recovers by itself after a restart of the host or of any service.
-- **Small.** One static Go binary of about 8 MB, one YAML file, no CUDA context of its own.
+Before the scheduler forwards a FLOP request, it freezes Pearl (`throttle` mode) or kills it and verifies that it has left the GPU (`kill` mode). It never stops, restarts or unloads anything of FLOP's. If it cannot establish the state of FLOP, Docker or the GPU, it stops Pearl and does not restart it.
+
+It runs unattended: it recovers by itself after a restart of the host or of any service, and it has a dry-run mode, a kill switch and Prometheus metrics. The whole thing is one static Go binary of about 8 MB and one YAML file.
 
 ## Overhead
 
@@ -31,9 +22,17 @@ Measured on two FLOP miners (an RTX 5060 Ti with a small model, an RTX PRO 6000 
 | Pearl after the turn | restarted after a 120 s cooldown | full rate 5 s later, same process |
 | Pearl during the turn | off | about 10% of its hashrate |
 
-The scheduler itself uses no GPU. Its largest cost is optional: sampling GPU use per process once a second for the metrics takes about 12% of one CPU core, and can be slowed down or switched off.
+The scheduler itself uses no GPU. Its largest cost is sampling GPU use per process once a second for the metrics, which takes about 12% of one CPU core. You can slow the sampling down or switch it off.
 
 `make bench` repeats the proxy micro-benchmark on your machine.
+
+## Dashboard
+
+The repository includes a Grafana dashboard, [`dashboards/flop-pearl-gpu-sharing.json`](dashboards/flop-pearl-gpu-sharing.json), built on the scheduler's own metrics.
+
+![Grafana dashboard: who has the GPU, time by scheduler state, GPU use by process and whole-card activity](docs/images/dashboard.png)
+
+This is a miner in `throttle` mode over about 100 minutes. Pearl (orange) had the GPU for 95.2% of the time and FLOP (blue) for 4.8%. The two blue stretches are bursts of FLOP turns, during which Pearl was frozen (`PEARL_THROTTLED`, yellow) and came back by itself. [docs/metrics.md](docs/metrics.md) explains each series.
 
 ## Quick start
 
@@ -53,7 +52,7 @@ flop-pearl-scheduler -check-config -config /etc/flop-pearl-scheduler/config.yaml
 systemctl daemon-reload && systemctl enable --now flop-pearl-scheduler
 ```
 
-On a host without systemd, [`deploy/script/run.sh`](deploy/script/run.sh) does what the unit does: it restarts the scheduler and removes the Pearl container however the scheduler ended.
+On a host without systemd, [`deploy/script/run.sh`](deploy/script/run.sh) does what the unit does. It restarts the scheduler and removes the Pearl container however the scheduler ended.
 
 ### Docker container
 
@@ -62,7 +61,7 @@ On a host without systemd, [`deploy/script/run.sh`](deploy/script/run.sh) does w
 docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
-The container runs with the host's network and PIDs, the Docker socket and `nvidia-smi` access. It is packaging, not a sandbox, and it has been tested less than the binary: see [the differences](docs/deployment.md#way-3-container).
+The container runs with the host's network and PIDs, the Docker socket and `nvidia-smi` access, so it isolates nothing. We have tested it less than the binary; see [the differences](docs/deployment.md#way-3-container).
 
 ### Then
 
@@ -93,13 +92,17 @@ make docker    # the container image
 make bench     # proxy overhead
 ```
 
-The tests drive the state machine against a fake Pearl runtime and a fake clock: no GPU or Docker needed.
+The tests drive the state machine against a fake Pearl runtime and a fake clock, so they need no GPU and no Docker.
 
 ## Status and limits
 
-This is working software from a small number of miners, not a finished product. Read [the known limits](docs/design.md#known-limits) before relying on it. The ones that matter most:
+We run this on a small number of miners. Read [the known limits](docs/design.md#known-limits) before relying on it, starting with these:
 
 - Once the worker points at it, the scheduler is a single point of failure for FLOP's inference path.
 - It depends on FLOP's internal worker and backend interfaces, checked against specific versions.
-- `PEARL_MINING` means the miner container is on the GPU, not that it hashes.
+- `PEARL_MINING` means the miner container is on the GPU. Check the miner's own log to see that it hashes.
 - Pearl earnings under frequent interruption are not established.
+
+## License
+
+[MIT](LICENSE)
