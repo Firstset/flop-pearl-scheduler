@@ -1,0 +1,76 @@
+# Configuration
+
+One YAML file, `/etc/flop-pearl-scheduler/config.yaml` by default (`-config <file>`). [`config.example.yaml`](../config.example.yaml) is a complete file. Unknown keys are an error. Check a file without starting anything:
+
+```bash
+flop-pearl-scheduler -check-config -config /etc/flop-pearl-scheduler/config.yaml
+```
+
+The file is read at start. Change it, then restart the scheduler.
+
+## Top level
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `dry_run` | `dry_run` goes through the states and logs what it would do; `enabled` manages Pearl |
+| `pearl_enabled` | `true` | Kill switch. `false` keeps the proxy up and Pearl off. Also `POST /admin/pearl?enabled=false` at run time, which lasts until the next restart |
+| `listen` | required | Address of the proxy, the one the worker's `OPENAI_BASE_URL` names. Use the gateway address of the worker's Docker network: the worker reaches it, the outside does not |
+| `admin_listen` | `127.0.0.1:9469` | Metrics, health, kill switch. Whoever reaches it can switch Pearl off: keep it on loopback |
+| `metrics_listen` | none | A second listener that serves `/metrics` and nothing else, for a scraper on another host |
+| `lock_file` | `/run/flop-pearl-scheduler.lock` | One scheduler per GPU. Its directory is created if missing |
+| `docker_socket` | `/var/run/docker.sock` | The Docker Engine socket |
+| `gpu_uuid` | required | The GPU both miners use: `nvidia-smi --query-gpu=uuid --format=csv,noheader` |
+
+## `flop`
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `backend_container` | required | Name of the inference backend's container. The proxy forwards to this container's address, re-read every `fast_health_interval`, and its processes are the only ones allowed on the GPU next to Pearl |
+| `backend_port` | `8000` | The backend's port inside its container |
+| `inference_key_file` | required | File with the bearer for the backend's `/health` |
+| `worker_diagnostics_url` | required | The worker's `/internal/session-diagnostics`: the liveness gate |
+| `worker_info_url` | none | The worker's `/session/info`. Read for the metric `flop_worker_ready` only |
+| `worker_token_file` | required | File with the bearer for the two worker URLs |
+| `require_worker_alive` | `true` | `false` takes the worker out of the safety gates |
+| `passthrough_get` | `[/health]` | GET paths forwarded without counting as GPU work |
+| `min_free_vram_mib` | `600` | Free VRAM required before Pearl is started |
+
+Both secret files are read at every check, so a rotated secret is picked up without a restart.
+
+## `pearl`
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `image` | required | The miner image. Pin a version, better a digest. The scheduler never pulls: `docker pull` it beforehand |
+| `container_name` | required | Name of the container the scheduler creates, kills and removes. It removes any container of that name |
+| `pool`, `address`, `worker` | required | Passed to the miner as `--proxy`, `--address` and `--worker` |
+| `extra_args` | `[]` | Appended to the miner's command line, for example a smaller workload shape |
+
+## `scheduling`
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `preemption` | `kill` | What a FLOP request does to a mining Pearl: `kill` or `throttle`. See [design.md](design.md#kill-or-throttle) |
+| `idle_cooldown` | `120s` | FLOP idle time before Pearl is started |
+| `preemption_timeout` | `2s` | Longest a FLOP request waits for Pearl to be frozen or gone. After that it is forwarded anyway |
+| `release_deadline` | `15s` | A stop that takes longer is a `FAULT` |
+| `cancel_hold` | `120s` | Busy time kept after a request that ended abnormally |
+| `start_timeout` | `30s` | Longest a start may take to reach its CUDA context |
+| `start_backoff` | `30s` | Pause after a failed start, doubled for each failure in a row |
+| `max_start_attempts` | `3` | Failed starts in a row before `FAULT` |
+| `fast_health_interval` | `2s` | Docker and `nvidia-smi`. Stale after five intervals |
+| `slow_health_interval` | `15s` | Backend `/health` and worker liveness. Stale after four intervals |
+| `gpu_sample_interval` | `1s` | GPU use per process, for the metrics only. `0` switches it off |
+| `gpu_card_interval` | `5s` | Pause between readings of the whole card (2 s each: power and activity), for the metrics only. `0` switches it off |
+| `throttle_period` | `5s` | Throttle: one thaw per period while FLOP is busy. This sets the throttled hashrate |
+| `throttle_on` | `100ms` | Throttle: length of the thaw. `0` keeps Pearl frozen for as long as FLOP is busy |
+| `throttle_resume_after` | `5s` | Throttle: FLOP idle time before Pearl is thawed for good |
+
+## Command line
+
+| Flag | Meaning |
+| --- | --- |
+| `-config <file>` | The config file |
+| `-check-config` | Load the file, report an error and exit. Touches nothing else |
+| `-remove-pearl` | Remove the Pearl container named in the file and exit. For a supervisor to run after the scheduler has ended; never while one is running |
+| `-version` | Print the version and exit |
