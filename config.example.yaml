@@ -1,0 +1,47 @@
+# flop-pearl-scheduler: example configuration. Every setting is described in docs/configuration.md.
+# Check a file without starting anything: flop-pearl-scheduler -check-config -config <file>
+
+mode: dry_run                 # dry_run logs what it would do and never touches Pearl; enabled manages Pearl
+pearl_enabled: true           # operator kill switch; also POST /admin/pearl?enabled=false at run time
+listen: 172.18.0.1:8001       # the proxy. Here: the gateway of the FLOP Compose network, which the worker reaches and the outside does not
+admin_listen: 127.0.0.1:9469  # metrics, health, kill switch: keep it on loopback
+# metrics_listen: 127.0.0.1:9470  # optional: /metrics only, for a scraper that must not reach the kill switch
+# lock_file: /run/flop-pearl-scheduler.lock
+# docker_socket: /var/run/docker.sock
+gpu_uuid: GPU-00000000-0000-0000-0000-000000000000  # nvidia-smi --query-gpu=uuid --format=csv,noheader
+
+flop:
+  backend_container: flop-miner-backend-1  # the inference backend's container; the proxy forwards to its address
+  backend_port: 8000
+  inference_key_file: /opt/flop-miner/secrets/inference_api_key   # bearer for the backend's /health
+  worker_diagnostics_url: http://127.0.0.1:8645/internal/session-diagnostics  # liveness: answers from memory
+  worker_info_url: http://127.0.0.1:8645/session/info  # optional. Readiness, as a metric only: it waits on the chain RPC
+  worker_token_file: /opt/flop-miner/secrets/session_auth_token   # bearer for the two worker URLs
+  require_worker_alive: true
+  passthrough_get: [/health]  # GET paths that are not GPU work; every other request counts as GPU work
+  min_free_vram_mib: 600      # free VRAM required before Pearl is started
+
+pearl:
+  image: pearlfortune/pearl-miner:v2.4.1  # pin a version, better a digest; pull it beforehand, the scheduler never pulls
+  container_name: pearl-miner
+  pool: global.pearlfortune.org:443
+  address: prl1REPLACE_WITH_YOUR_PEARL_ADDRESS
+  worker: my-flop-miner
+  extra_args: []              # appended to the miner's command line
+
+scheduling:
+  preemption: throttle        # what a FLOP request does to a mining Pearl: kill (default) or throttle
+  idle_cooldown: 120s         # FLOP idle time before Pearl is started
+  preemption_timeout: 2s      # longest a FLOP request waits for Pearl to be frozen or gone
+  release_deadline: 15s       # a stop that takes longer is a FAULT
+  cancel_hold: 120s           # busy time kept after a request that ended abnormally
+  start_timeout: 30s
+  start_backoff: 30s
+  max_start_attempts: 3
+  fast_health_interval: 2s    # Docker and nvidia-smi
+  slow_health_interval: 15s   # backend /health and worker liveness
+  gpu_sample_interval: 1s     # GPU use per process, for the metrics only; 0 switches it off
+  gpu_card_interval: 5s       # pause between readings of the whole card (2 s each: power and activity); 0 switches it off
+  throttle_period: 5s         # throttle: one thaw per period while FLOP is busy; this sets the throttled hashrate
+  throttle_on: 100ms          # throttle: length of the thaw; 0 keeps Pearl frozen while FLOP is busy
+  throttle_resume_after: 5s   # throttle: FLOP idle time before Pearl is thawed for good

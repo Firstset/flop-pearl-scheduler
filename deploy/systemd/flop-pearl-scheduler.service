@@ -1,0 +1,20 @@
+# flop-pearl-scheduler on a FLOP miner host. systemd is the independent watchdog: it restarts
+# the proxy, and ExecStopPost removes the Pearl container however the process ended.
+[Unit]
+Description=FLOP and Pearl Scheduler
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+# At boot the Docker network and the backend container may not be there yet: retry for ever
+# instead of giving up after five quick failures.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/flop-pearl-scheduler -config /etc/flop-pearl-scheduler/config.yaml
+ExecStopPost=-/usr/local/bin/flop-pearl-scheduler -config /etc/flop-pearl-scheduler/config.yaml -remove-pearl
+Restart=always
+RestartSec=1
+# Shutdown lets in-flight FLOP requests finish, for up to 60 s.
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target
