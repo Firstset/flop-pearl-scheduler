@@ -44,7 +44,7 @@ The scheduler is in `FAULT` when a stop of Pearl could not be verified, or when 
 
 1. `curl -s 127.0.0.1:9469/readyz | jq .fault`
 2. `pearl_release_not_verified`: look for what is on the GPU besides the backend, with `nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv` and `docker ps -a`. A process that is neither the backend's nor Pearl's keeps every stop from being verified.
-3. `pearl_start_failed`: `docker logs pearl-miner` if the container is still there, and the `Pearl start failed` lines in the scheduler's log. A missing image is the usual cause: the scheduler does not pull.
+3. `pearl_start_failed`: `docker logs pearl-miner` if the container is still there, and the `Pearl start failed` lines in the scheduler's log. A missing image is the usual cause, because the scheduler does not pull.
 4. When the cause is gone: `POST /admin/clear-fault`.
 
 ## Troubleshooting

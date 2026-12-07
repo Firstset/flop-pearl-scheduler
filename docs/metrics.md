@@ -54,12 +54,12 @@ A FLOP turn is often shorter than a scrape interval, so a gauge read at scrape t
 
 The GPU figures come from two loops. `nvidia-smi pmon -c 1 -s um` gives the use per process and runs every `scheduling.gpu_sample_interval`. `nvidia-smi dmon -c 3 -s p --gpm-metrics 1` gives the power and the engine activity; a call takes about 2 s because the counter needs two readings, and `scheduling.gpu_card_interval` is the pause between two calls. Processes are matched to the two containers by PID, through `docker top`.
 
-The sampling feeds nothing but the metrics: a failing `nvidia-smi` drops samples and cannot stop Pearl. After a gap one per-process sample stands for 5 s at most, and one reading of the card for 21 s. What the sampling costs is in [benchmarks.md](benchmarks.md#what-the-scheduler-itself-uses).
+The sampling feeds only the metrics, so a failing `nvidia-smi` drops samples and cannot stop Pearl. After a gap one per-process sample stands for 5 s at most, and one reading of the card for 21 s. What the sampling costs is in [benchmarks.md](benchmarks.md#what-the-scheduler-itself-uses).
 
 ## How to read them
 
 - **Who has the GPU** is the state time: FLOP in `FLOP_BUSY`, `PREEMPTING` and `PEARL_THROTTLED`, Pearl in `PEARL_MINING`, nobody in the rest. It is exact, but it says who was allowed on the GPU, not how hard the GPU worked.
-- **For a single turn, read the scheduler's own counters** (`flop_busy_seconds_total`, the state seconds, the request histogram): they match the log to the millisecond. The per-process figures are samples, one a second, and are right over many turns.
+- **For a single turn, read the scheduler's own counters** (`flop_busy_seconds_total`, the state seconds, the request histogram). They match the log to the millisecond. The per-process figures are samples, one a second, and are right over many turns.
 - **The whole card's activity is the hardware counter, not `utilization.gpu`.** On Blackwell cards the classic figure can stay at 100% after a process on the GPU ends abnormally (NVIDIA bug 5446845, [forum thread](https://forums.developer.nvidia.com/t/bug-rtx-5090-gpus-remain-at-100-sm-with-no-process-after-pytorch-ddp-sigterm/381452)), and the scheduler ends Pearl with SIGKILL. We measured it on an RTX PRO 6000 Blackwell with only the idle FLOP model loaded: `utilization.gpu` 100%, the hardware counters 0.0, the card at about 100 W against 535 W when Pearl mines. So `gpu_active_*` is the GPM graphics activity (`gract` in `dmon`).
 - **SM% is the share of time a process had a kernel running on the GPU**, not the compute it got. During a FLOP turn with Pearl frozen, the rounds Pearl had queued still show for a moment, and the two owners can add up to more than 100%.
 - **Hashrate and shares are not here.** The scheduler does not read the miner's log.

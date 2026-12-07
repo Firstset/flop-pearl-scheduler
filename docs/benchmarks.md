@@ -9,7 +9,7 @@ What the scheduler costs FLOP, what Pearl gets, and what the scheduler itself us
 | VRAM in use | FLOP 14,422 MiB, Pearl 326 MiB | FLOP 89,204 MiB, Pearl 964 MiB |
 | Pearl Fortune miner v2.4.1, unthrottled | about 102 T/s at 140 W | about 460 T/s at 530 W |
 
-Treat the figures as what we saw on these two machines, with few repetitions. They are not guarantees.
+These are the figures we saw on two machines, with few repetitions.
 
 ## The proxy
 
@@ -43,7 +43,7 @@ The admission wait is the only time a request spends on Pearl's account before i
 | Miner B, 48 tokens | 1.07 s | | 1.56 s |
 | Miner B, 512 tokens | 11.1 s | | 11.7 to 12.9 s |
 
-- With the kill, the cost is the wait: about a quarter of a second per burst.
+- With the kill, the cost is the wait, about a quarter of a second per burst.
 - With the throttle and a small model, nothing measurable.
 - With the throttle and a model that fills the GPU, 5 to 15% of the turn: the GPU finishes the rounds Pearl had queued when it was frozen, and each thaw (100 ms every 5 s) queues more. `throttle_on: 0s` removes the thaws and leaves only the queued rounds at the start of a busy period.
 - Paid FLOP sessions settled through the proxy in both modes, with the turn verified by the client.
@@ -94,6 +94,6 @@ In 30 minutes of continuous throttling at a 5 s period (360 cycles) the miner st
 
 ## Not measured
 
-- A FLOP backend with calibration on the GPU: it would pass through the proxy and preempt Pearl like a turn, but we have not seen one.
-- A stopped backend, a Docker daemon that does not answer, a failing `nvidia-smi`: covered by the unit tests only, because each would have meant disturbing a live FLOP miner.
+- Calibration on the GPU. It would pass through the proxy and preempt Pearl like a turn, but we have not seen a backend do it.
+- A stopped backend, a Docker daemon that does not answer, and a failing `nvidia-smi`. Only the unit tests cover these, because each would have meant disturbing a live FLOP miner.
 - Pearl shares and payout under frequent kills or freezes, against an uninterrupted run.

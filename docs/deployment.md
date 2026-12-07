@@ -1,8 +1,8 @@
 # Deployment
 
-Three ways to run the same program on a FLOP miner host: a binary under systemd, a binary under the run script where there is no systemd, or a container. The steps around them are the same.
+You can run the scheduler on a FLOP miner host in three ways: as a binary under systemd, as a binary under the run script where there is no systemd, or as a container. The steps around them are the same.
 
-The binary under systemd is the recommended way. The scheduler is in FLOP's inference path and controls Docker, so it gains nothing from being a container: the Docker socket is root on the host either way, and a host process survives a Docker restart.
+We recommend the binary under systemd. The scheduler is in FLOP's inference path and controls Docker, so it gains nothing from being a container. The Docker socket is root on the host either way, and a host process survives a Docker restart.
 
 ## What the host needs
 
@@ -31,20 +31,20 @@ docker inspect <worker-container> --format '{{range $name, $net := .NetworkSetti
 docker exec <worker-container> printenv OPENAI_BASE_URL
 ```
 
-Also: the files that hold the backend's inference API key and the worker's session auth token (`flop.inference_key_file`, `flop.worker_token_file`), and the worker's session port for `flop.worker_diagnostics_url`.
+You also need the files that hold the backend's inference API key and the worker's session auth token (`flop.inference_key_file`, `flop.worker_token_file`), and the worker's session port for `flop.worker_diagnostics_url`.
 
 If the host firewall drops traffic from containers to the host, allow the worker's Docker network to reach the `listen` port.
 
 ## Order of the rollout
 
-The order matters, because of two facts: while the worker still talks to the backend directly, the scheduler sees no FLOP work, and once the worker talks to the proxy, the scheduler has to be up.
+The order matters. While the worker still talks to the backend directly, the scheduler sees no FLOP work. Once the worker talks to the proxy, the scheduler has to be up.
 
 1. **Install and start in `dry_run`.** Nothing touches Pearl or FLOP yet.
 2. **Check it.** `curl -s 127.0.0.1:9469/readyz` should show `IDLE_COOLDOWN`, then `PEARL_MINING` with `"dry_run":true`, and `BackendOK` and `WorkerAlive` true. Probe the backend through the proxy: `curl -s -H "Authorization: Bearer $(cat <inference_key_file>)" http://<listen>/health`.
-3. **Point the worker at the proxy.** Set the worker's `OPENAI_BASE_URL` to `http://<listen>/v1` and recreate the worker container. A recreate takes the worker away for a minute or two: pick a moment without a session. From now on the scheduler is in FLOP's inference path.
+3. **Point the worker at the proxy.** Set the worker's `OPENAI_BASE_URL` to `http://<listen>/v1` and recreate the worker container. A recreate takes the worker away for a minute or two, so pick a moment without a session. From now on the scheduler is in FLOP's inference path.
 4. **See a request go through.** Every FLOP turn is now a `flop request` line in the scheduler's log.
 5. **Enable.** `docker pull` the Pearl image, set `mode: enabled`, restart the scheduler at a moment without a turn. Pearl starts after `idle_cooldown`.
-6. **Check that Pearl hashes.** `docker logs --tail 20 pearl-miner` should show a hashrate. The state `PEARL_MINING` alone does not prove it: see [operations.md](operations.md#troubleshooting).
+6. **Check that Pearl hashes.** `docker logs --tail 20 pearl-miner` should show a hashrate. The state `PEARL_MINING` alone does not prove it; see [operations.md](operations.md#troubleshooting).
 
 Enabling before step 3 would leave Pearl on the GPU during FLOP turns the scheduler cannot see.
 
@@ -90,7 +90,7 @@ nohup setsid /usr/local/bin/flop-pearl-scheduler-run >> /var/log/flop-pearl-sche
 
 The script does what the unit does: it restarts the scheduler after `RESTART_DELAY` seconds (1 by default) and removes the Pearl container after every exit. `SIGTERM` to the script stops the scheduler cleanly and ends the loop. The binary and the config file come from `FLOP_PEARL_SCHEDULER_BIN` and `FLOP_PEARL_SCHEDULER_CONFIG`.
 
-Two things systemd did that are now yours: starting the script again after the host or the rental restarts, and rotating the log.
+Without systemd, you have to start the script again after the host or the rental restarts, and rotate the log yourself.
 
 ## Way 3: container
 
@@ -113,7 +113,7 @@ What the container is given, and why:
 | --- | --- |
 | `network_mode: host` | The proxy listens on the address the worker calls, and reaches the backend container and the worker's port as the binary on the host would |
 | `pid: host` | `nvidia-smi` lists GPU processes by host PID, and the scheduler matches them against `docker top` to tell the backend's processes from Pearl's. Without it the checks that Pearl has left the GPU, and that it has arrived, do not work |
-| the Docker socket | To manage the Pearl container. This is root on the host: the container is packaging, not a sandbox |
+| the Docker socket | To manage the Pearl container. This is root on the host, so the container isolates nothing |
 | the GPU, capability `utility` | For `nvidia-smi`, which the NVIDIA Container Toolkit puts into the container. The scheduler opens no CUDA context and does not show up as a GPU process |
 | `restart: always` | The restart after a crash |
 | `stop_grace_period: 75s` | A stop lets in-flight FLOP requests finish |
@@ -122,7 +122,7 @@ Where it differs from the binary:
 
 - **A container that is killed outright leaves Pearl running until it is back.** Inside the container the run script removes Pearl when the scheduler process ends by itself (a crash, an out-of-memory kill of the process), and a clean stop removes it too. `docker kill`, or anything else that takes the whole container down at once, does not; the scheduler removes the leftover Pearl when Docker has restarted it. Under systemd `ExecStopPost` closes this gap.
 - **A restart of the Docker daemon takes the proxy down with the backend.**
-- **Tested less.** The measurements in [benchmarks.md](benchmarks.md) were taken with the binary, under systemd and under a run script. The image has been run end to end in `dry_run` against stub services, not yet on a GPU host: do steps 1 and 2 of the rollout with care, and check that `/readyz` reports `GPUOK` true.
+- **We have tested it less.** We took the measurements in [benchmarks.md](benchmarks.md) with the binary, under systemd and under a run script. We have run the image end to end in `dry_run` against stub services, but not yet on a GPU host. Check that `/readyz` reports `GPUOK` true before you go past step 2 of the rollout.
 
 ## Taking it out
 
