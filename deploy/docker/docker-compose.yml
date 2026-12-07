@@ -1,0 +1,42 @@
+# flop-pearl-scheduler as a container. From the repository root:
+#
+#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#
+# The container is not a sandbox: it holds the Docker socket, which is root on the host. It
+# is a way to ship and restart the binary. See docs/deployment.md before using it.
+services:
+  flop-pearl-scheduler:
+    build:
+      context: ../..
+    image: flop-pearl-scheduler:local
+    container_name: flop-pearl-scheduler
+    restart: always
+    # The host's network: the proxy listens on the address the FLOP worker calls (`listen`),
+    # and reaches the backend container, the worker's port and the Docker-assigned addresses
+    # exactly as the binary on the host would.
+    network_mode: host
+    # The host's PIDs: nvidia-smi lists GPU processes by host PID, and the scheduler matches
+    # them against `docker top`. Without this it cannot tell the backend's processes from Pearl's.
+    pid: host
+    # Shutdown lets in-flight FLOP requests finish, for up to 60 s.
+    stop_grace_period: 75s
+    environment:
+      FLOP_PEARL_SCHEDULER_CONFIG: /etc/flop-pearl-scheduler/config.yaml
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/flop-pearl-scheduler:/etc/flop-pearl-scheduler:ro
+      # The lock that keeps a second scheduler off the same GPU. Set
+      # `lock_file: /run/flop-pearl-scheduler/lock` in the config file.
+      - /run/flop-pearl-scheduler:/run/flop-pearl-scheduler
+      # The files named by flop.inference_key_file and flop.worker_token_file, at the same
+      # paths as in the config file. Change this to where your miner keeps them.
+      - /opt/flop-miner/secrets:/opt/flop-miner/secrets:ro
+    # nvidia-smi and the driver's libraries, from the NVIDIA Container Toolkit. The scheduler
+    # only reads the GPU; it never opens a CUDA context.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, utility]
