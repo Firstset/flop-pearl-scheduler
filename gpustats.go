@@ -121,7 +121,12 @@ func parseDmon(out string) (cardLoad, error) {
 			}
 		}
 		if i, ok := col["gract"]; ok && i < len(f) {
-			if v, err := strconv.ParseFloat(f[i], 64); err == nil {
+			// The counter sometimes reads garbage: about -2147483648 in one row or in both,
+			// 19 times in four days on an RTX PRO 6000 Blackwell. One such row took 73 million
+			// seconds off gpu_active_seconds_total, and VictoriaMetrics then reads the drop as
+			// a counter reset and returns a rate of 0 for the rest of the query range. A row
+			// outside 0..100 is left out; with no row left the sample has no activity at all.
+			if v, err := strconv.ParseFloat(f[i], 64); err == nil && v >= 0 && v <= 100 {
 				active += v
 				nActive++
 			}

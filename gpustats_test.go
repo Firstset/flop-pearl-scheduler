@@ -185,6 +185,16 @@ func TestParseDmon(t *testing.T) {
 	if err != nil || !math.IsNaN(load.ActivePct) || load.Watts != 60 {
 		t.Fatalf("no gract column: %+v %v", load, err)
 	}
+	// A garbage reading of the counter is left out, in one row or in all of them, and never
+	// reaches the counter.
+	load, err = parseDmon("# gpu    pwr  gtemp  mtemp      gract \n# Idx      W      C      C      GPM:% \n    0    535     81      -          - \n    0    533     81      - -2147483648 \n    0    535     81      -         99 \n")
+	if err != nil || load.ActivePct != 99 || !near(load.Watts, 1603.0/3) {
+		t.Fatalf("one garbage row: %+v %v", load, err)
+	}
+	load, err = parseDmon("# gpu    pwr  gtemp  mtemp      gract \n# Idx      W      C      C      GPM:% \n    0    535     81      -          - \n    0    533     81      - -2147483648 \n    0    535     81      - -2019021746 \n")
+	if err != nil || !math.IsNaN(load.ActivePct) || !near(load.Watts, 1603.0/3) {
+		t.Fatalf("only garbage rows: %+v %v", load, err)
+	}
 	for name, out := range map[string]string{"empty": "", "no rows": "# gpu    pwr  gract \n", "no power": "# gpu    pwr  gract \n    0      -      5 \n"} {
 		if _, err := parseDmon(out); err == nil {
 			t.Errorf("%s: want an error", name)
