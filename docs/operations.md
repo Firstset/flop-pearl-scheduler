@@ -11,6 +11,8 @@ On `admin_listen` (`127.0.0.1:9469`):
 | `GET /metrics` | Prometheus text format: [metrics.md](metrics.md) |
 | `POST /admin/pearl?enabled=true\|false` | The kill switch. `false` kills Pearl and keeps it off; the proxy stays up. Lasts until the next restart, which reads `pearl_enabled` from the config file again |
 | `POST /admin/clear-fault` | Leave `FAULT` after looking at it |
+| `GET /admin/throttle` | The throttle settings in force, as JSON |
+| `POST /admin/throttle?preemption=kill\|throttle&throttle_period=5s&throttle_on=100ms&throttle_resume_after=5s` | Change them without a restart: [below](#changing-the-throttle-at-run-time) |
 
 `metrics_listen`, when set, serves `/metrics` and nothing else.
 
@@ -21,9 +23,30 @@ curl -s 127.0.0.1:9469/readyz | jq                            # state and health
 curl -s -X POST '127.0.0.1:9469/admin/pearl?enabled=false'    # Pearl off, proxy stays
 curl -s -X POST '127.0.0.1:9469/admin/pearl?enabled=true'
 curl -s -X POST 127.0.0.1:9469/admin/clear-fault
+curl -s 127.0.0.1:9469/admin/throttle | jq                    # throttle settings in force
+curl -s -X POST '127.0.0.1:9469/admin/throttle?throttle_on=0' # Pearl frozen for as long as FLOP is busy
 docker logs --tail 20 pearl-miner                             # the hashrate
 journalctl -u flop-pearl-scheduler -f                         # or the run script's log, or docker logs
 ```
+
+## Changing the throttle at run time
+
+`POST /admin/throttle` changes `preemption`, `throttle_period`, `throttle_on` and `throttle_resume_after` in the running scheduler. The parameters have the names and the values of the config file's keys. Give the ones you want to change; the others keep their value.
+
+```bash
+curl -s -X POST '127.0.0.1:9469/admin/throttle?throttle_period=5s&throttle_on=250ms'  # a 250 ms thaw every 5 s
+curl -s -X POST '127.0.0.1:9469/admin/throttle?throttle_on=0'                         # no thaw while FLOP is busy
+curl -s -X POST '127.0.0.1:9469/admin/throttle?preemption=kill'                       # kill instead of freeze
+```
+
+- New timing holds from the next slice, also when Pearl is throttled at that moment.
+- `preemption=throttle` holds from the next FLOP request that meets a mining Pearl.
+- `preemption=kill` holds at once. A Pearl that is throttled under a FLOP request is killed within half a second and starts again after `idle_cooldown`.
+- A change is checked like the config file and applied as a whole. A value that does not pass, or a parameter the endpoint does not know, is a 400 and changes nothing.
+
+The change lasts until the next restart, which reads the config file again. The reply shows the settings in force and says so. To keep them, write the same values under `scheduling:` in the config file. Every change is logged as `throttling changed by operator`.
+
+`mode` and everything else in the config file still need a restart.
 
 ## The log
 

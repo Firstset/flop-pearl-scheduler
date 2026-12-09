@@ -6,7 +6,7 @@ One YAML file, `/etc/flop-pearl-scheduler/config.yaml` by default (`-config <fil
 flop-pearl-scheduler -check-config -config /etc/flop-pearl-scheduler/config.yaml
 ```
 
-The file is read at start. Change it, then restart the scheduler.
+The file is read at start. Change it, then restart the scheduler. Two things can also be changed in the running scheduler, until the next restart: the kill switch (`pearl_enabled`) and the throttle settings (`preemption` and the three `throttle_*` keys). See [operations.md](operations.md#endpoints).
 
 ## Top level
 
@@ -15,7 +15,7 @@ The file is read at start. Change it, then restart the scheduler.
 | `mode` | `dry_run` | `dry_run` goes through the states and logs what it would do; `enabled` manages Pearl |
 | `pearl_enabled` | `true` | Kill switch. `false` keeps the proxy up and Pearl off. Also `POST /admin/pearl?enabled=false` at run time, which lasts until the next restart |
 | `listen` | required | Address of the proxy, the one the worker's `OPENAI_BASE_URL` names. Use the gateway address of the worker's Docker network: the worker reaches it, the outside does not |
-| `admin_listen` | `127.0.0.1:9469` | Metrics, health, kill switch. Whoever reaches it can switch Pearl off: keep it on loopback |
+| `admin_listen` | `127.0.0.1:9469` | Metrics, health, kill switch, throttle settings. Whoever reaches it can switch Pearl off: keep it on loopback |
 | `metrics_listen` | none | A second listener that serves `/metrics` and nothing else, for a scraper on another host |
 | `lock_file` | `/run/flop-pearl-scheduler.lock` | One scheduler per GPU. Its directory is created if missing |
 | `docker_socket` | `/var/run/docker.sock` | The Docker Engine socket |

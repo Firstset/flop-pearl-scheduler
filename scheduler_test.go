@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -664,4 +665,127 @@ func TestAdmitReportsWhatItMet(t *testing.T) {
 	}
 	release(false)
 	r2(false)
+}
+
+func TestThrottleTimingChangesAtRunTime(t *testing.T) {
+	h := throttled(t, func(s *Settings) { s.ThrottleOn = 0 }) // frozen throughout
+	release, _, _ := h.o.Admit(context.Background())
+	defer release(false)
+	time.Sleep(100 * time.Millisecond)
+	if _, _, unpauses := h.p.frozen(); unpauses != 0 {
+		t.Fatalf("throttle_on 0 must keep Pearl frozen, got %d thaws", unpauses)
+	}
+	// A slice per period, in the stretch that is under way and waits out a long timer.
+	if _, err := h.o.UpdateThrottling(func(th *Throttling) error { th.On = 5 * time.Millisecond; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, _, unpauses := h.p.frozen(); unpauses < 2 {
+		t.Fatalf("want slices after the change, got %d thaws", unpauses)
+	}
+	// And back to frozen throughout.
+	if _, err := h.o.UpdateThrottling(func(th *Throttling) error { th.On = 0; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // a slice that was under way ends
+	paused, _, unpauses := h.p.frozen()
+	time.Sleep(150 * time.Millisecond)
+	if _, _, u2 := h.p.frozen(); !paused || u2 != unpauses {
+		t.Fatalf("want Pearl frozen throughout again: paused=%v thaws %d -> %d", paused, unpauses, u2)
+	}
+	// A change that does not validate leaves everything as it was.
+	before := h.o.Throttling()
+	if _, err := h.o.UpdateThrottling(func(th *Throttling) error { th.On = th.Period; return nil }); err == nil {
+		t.Fatal("throttle_on as long as throttle_period was accepted")
+	}
+	if got := h.o.Throttling(); got != before {
+		t.Fatalf("rejected change was applied: %+v", got)
+	}
+}
+
+func TestPreemptionModeChangesAtRunTime(t *testing.T) {
+	// kill -> throttle: the next request freezes Pearl.
+	h := newHarness(t, nil)
+	h.mining()
+	if _, err := h.o.UpdateThrottling(func(th *Throttling) error {
+		*th = Throttling{Throttle: true, Period: 30 * time.Millisecond, On: 0, ResumeAfter: 5 * time.Second}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, killsBefore, _ := h.p.counts()
+	release, _, pearl := h.o.Admit(context.Background())
+	if paused, _, _ := h.p.frozen(); pearl != PearlThrottled || !paused {
+		t.Fatalf("request met Pearl %q, paused=%v", pearl, paused)
+	}
+	// throttle -> kill during that request: Pearl leaves the GPU without waiting for another one.
+	if _, err := h.o.UpdateThrottling(func(th *Throttling) error { th.Throttle = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	h.healthy()
+	if s := h.settle(); s != StateBusy {
+		t.Fatalf("got %s", s)
+	}
+	if _, kills, running := h.p.counts(); kills != killsBefore+1 || running {
+		t.Fatalf("want Pearl killed: kills=%d running=%v", kills-killsBefore, running)
+	}
+	if h.o.Snapshot().Throttled {
+		t.Fatal("still throttled after the kill")
+	}
+	release(false)
+
+	// throttle -> kill while throttled and a new request arrives before any tick.
+	h = throttled(t, func(s *Settings) { s.ThrottleOn = 0 })
+	r1, _, _ := h.o.Admit(context.Background())
+	if _, err := h.o.UpdateThrottling(func(th *Throttling) error { th.Throttle = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	r2, _, pearl := h.o.Admit(context.Background())
+	if _, _, running := h.p.counts(); pearl != PearlPreempted || running {
+		t.Fatalf("request met Pearl %q, running=%v", pearl, running)
+	}
+	r1(false)
+	r2(false)
+}
+
+func TestThrottleEndpoint(t *testing.T) {
+	h := throttled(t, nil)
+	srv := httptest.NewServer(throttleHandler(h.o, "/etc/x/config.yaml"))
+	defer srv.Close()
+	call := func(method, query string) (int, string) {
+		req, _ := http.NewRequest(method, srv.URL+query, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := call("GET", ""); code != 200 || body != `{"preemption":"throttle","throttle_period":"30ms","throttle_on":"5ms","throttle_resume_after":"5s"}`+"\n" {
+		t.Fatalf("GET: %d %s", code, body)
+	}
+	code, body := call("POST", "?throttle_period=10s&throttle_on=500ms")
+	want := Throttling{Throttle: true, Period: 10 * time.Second, On: 500 * time.Millisecond, ResumeAfter: 5 * time.Second}
+	if got := h.o.Throttling(); code != 200 || got != want {
+		t.Fatalf("POST: %d %s, in force %+v", code, body, got)
+	}
+	if !strings.Contains(body, `"throttle_on":"500ms"`) || !strings.Contains(body, "/etc/x/config.yaml") {
+		t.Fatalf("reply must show the settings and name the config file: %s", body)
+	}
+	if code, _ := call("POST", "?preemption=kill"); code != 200 || h.o.Throttling().Throttle {
+		t.Fatalf("POST preemption=kill: %d", code)
+	}
+	want.Throttle = false
+	for _, bad := range []string{"", "?throttle_on=10s", "?throttle_on=-1s", "?throttle_on=5", "?preemption=pause", "?throtle_on=1s", "?throttle_on=1s&throttle_period=fast"} {
+		if code, body := call("POST", bad); code != 400 {
+			t.Fatalf("POST %q: %d %s", bad, code, body)
+		}
+		if got := h.o.Throttling(); got != want {
+			t.Fatalf("POST %q changed the settings: %+v", bad, got)
+		}
+	}
+	if code, _ := call("DELETE", ""); code != 405 {
+		t.Fatalf("DELETE: %d", code)
+	}
 }
