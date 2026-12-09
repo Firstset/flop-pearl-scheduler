@@ -123,8 +123,8 @@ func loadConfig(path string) (*Config, error) {
 	if s.GPUSampleInterval < 0 || s.GPUCardInterval < 0 {
 		return nil, fmt.Errorf("config: scheduling.gpu_sample_interval and gpu_card_interval may not be negative")
 	}
-	if s.ThrottleOn < 0 || s.ThrottlePeriod <= s.ThrottleOn || s.ThrottleResumeAfter < 0 {
-		return nil, fmt.Errorf("config: scheduling.throttle_period must be longer than throttle_on, and neither may be negative")
+	if err := (Throttling{Period: s.ThrottlePeriod, On: s.ThrottleOn, ResumeAfter: s.ThrottleResumeAfter}).validate(); err != nil {
+		return nil, fmt.Errorf("config: scheduling.%w", err)
 	}
 	return c, nil
 }
@@ -411,6 +411,7 @@ func main() {
 		o.ClearFault()
 		_ = json.NewEncoder(w).Encode(o.Snapshot())
 	})
+	admin.HandleFunc("/admin/throttle", throttleHandler(o, *cfgPath))
 	adminSrv := &http.Server{Addr: cfg.AdminListen, Handler: admin}
 
 	errc := make(chan error, 3)
@@ -440,6 +441,75 @@ func main() {
 		_ = metricsSrv.Shutdown(sctx)
 	}
 	log.Info("stopped")
+}
+
+// throttleHandler shows the throttle settings in force (GET) and changes them (POST). The
+// parameters carry the names of the config file's keys; those left out keep their value.
+func throttleHandler(o *Scheduler, cfgPath string) http.HandlerFunc {
+	type reply struct {
+		Preemption          string `json:"preemption"`
+		ThrottlePeriod      string `json:"throttle_period"`
+		ThrottleOn          string `json:"throttle_on"`
+		ThrottleResumeAfter string `json:"throttle_resume_after"`
+		Note                string `json:"note,omitempty"`
+	}
+	write := func(w http.ResponseWriter, t Throttling, note string) {
+		mode := "kill"
+		if t.Throttle {
+			mode = "throttle"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(reply{mode, t.Period.String(), t.On.String(), t.ResumeAfter.String(), note})
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			write(w, o.Throttling(), "")
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "GET, or POST ?preemption=kill|throttle&throttle_period=5s&throttle_on=100ms&throttle_resume_after=5s", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		if len(q) == 0 {
+			http.Error(w, "nothing to change: give preemption, throttle_period, throttle_on or throttle_resume_after", http.StatusBadRequest)
+			return
+		}
+		before := o.Throttling()
+		t, err := o.UpdateThrottling(func(t *Throttling) error {
+			for name, v := range q {
+				var err error
+				switch name {
+				case "preemption":
+					if v[0] != "kill" && v[0] != "throttle" {
+						return errors.New("preemption must be kill or throttle")
+					}
+					t.Throttle = v[0] == "throttle"
+				case "throttle_period":
+					t.Period, err = time.ParseDuration(v[0])
+				case "throttle_on":
+					t.On, err = time.ParseDuration(v[0])
+				case "throttle_resume_after":
+					t.ResumeAfter, err = time.ParseDuration(v[0])
+				default:
+					return fmt.Errorf("unknown parameter %q", name)
+				}
+				if err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		note := "Nothing changed: these are the settings already in force."
+		if t != before {
+			note = "In force now, until the next restart: a restart reads the config file again. To keep these settings, write them under scheduling: in " + cfgPath + "."
+		}
+		write(w, t, note)
+	}
 }
 
 func b2f(b bool) float64 {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -89,6 +90,21 @@ type Settings struct {
 	ThrottleResumeAfter time.Duration // FLOP idle time before Pearl is thawed for good
 }
 
+// Throttling is the part of the settings an operator can change while the scheduler runs.
+type Throttling struct {
+	Throttle    bool // false: a FLOP request kills Pearl
+	Period      time.Duration
+	On          time.Duration
+	ResumeAfter time.Duration
+}
+
+func (t Throttling) validate() error {
+	if t.On < 0 || t.Period <= t.On || t.ResumeAfter < 0 {
+		return errors.New("throttle_period must be longer than throttle_on, and neither may be negative")
+	}
+	return nil
+}
+
 type preemptOp struct{ done chan struct{} }
 
 // throttleOp is one stretch of throttling, from the first freeze to the final thaw or a kill.
@@ -98,6 +114,8 @@ type throttleOp struct {
 }
 
 type Scheduler struct {
+	// cfg is fixed after NewScheduler, except for the four throttle fields: those change in
+	// UpdateThrottling and are read with mu held.
 	cfg   Settings
 	pearl PearlRuntime
 	gpu   GPUView
@@ -119,9 +137,10 @@ type Scheduler struct {
 	startFailures int
 	nextStartAt   time.Time
 	preempt       *preemptOp
-	throttle      *throttleOp // non-nil while Pearl is throttled
-	resuming      bool        // the final thaw is under way
-	throttleIdle  time.Time   // since when FLOP has been idle during a throttle
+	throttle      *throttleOp   // non-nil while Pearl is throttled
+	resuming      bool          // the final thaw is under way
+	throttleIdle  time.Time     // since when FLOP has been idle during a throttle
+	retune        chan struct{} // closed, and replaced, when the throttle settings change
 	fast          FastHealth
 	slow          SlowHealth
 	startedAt     time.Time
@@ -129,7 +148,7 @@ type Scheduler struct {
 }
 
 func NewScheduler(cfg Settings, pearl PearlRuntime, gpu GPUView, log *slog.Logger, m *Metrics) *Scheduler {
-	o := &Scheduler{cfg: cfg, pearl: pearl, gpu: gpu, log: log, m: m, now: time.Now, state: StateUnknown, enabled: true}
+	o := &Scheduler{cfg: cfg, pearl: pearl, gpu: gpu, log: log, m: m, now: time.Now, state: StateUnknown, enabled: true, retune: make(chan struct{})}
 	// Until the first reconciliation proves otherwise, assume a Pearl container is there.
 	o.pearlUp = !cfg.DryRun
 	m.SetState(StateUnknown)
@@ -174,6 +193,43 @@ func (o *Scheduler) SetEnabled(v bool) {
 	o.enabled = v
 	o.mu.Unlock()
 	o.log.Info("kill switch", "pearl_enabled", v)
+}
+
+// throttling is the throttle settings in force. Caller holds mu.
+func (o *Scheduler) throttling() Throttling {
+	return Throttling{o.cfg.Throttle, o.cfg.ThrottlePeriod, o.cfg.ThrottleOn, o.cfg.ThrottleResumeAfter}
+}
+
+func (o *Scheduler) Throttling() Throttling {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.throttling()
+}
+
+// UpdateThrottling lets an operator change the throttle settings without a restart. change
+// gets the settings in force; the result is validated and applied as a whole, or not at all.
+// New timing holds from the next slice, also in a stretch of throttling that is under way.
+// A switch to throttle holds from the next FLOP request that meets a mining Pearl. A switch
+// to kill holds at once: a Pearl that is throttled under FLOP work is killed at the next tick.
+func (o *Scheduler) UpdateThrottling(change func(*Throttling) error) (Throttling, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	old := o.throttling()
+	t := old
+	if err := change(&t); err != nil {
+		return old, err
+	}
+	if err := t.validate(); err != nil {
+		return old, err
+	}
+	if t == old {
+		return old, nil
+	}
+	o.cfg.Throttle, o.cfg.ThrottlePeriod, o.cfg.ThrottleOn, o.cfg.ThrottleResumeAfter = t.Throttle, t.Period, t.On, t.ResumeAfter
+	close(o.retune) // wakes the slice loop, which may be waiting out a long period
+	o.retune = make(chan struct{})
+	o.log.Info("throttling changed by operator", "throttle", t.Throttle, "period", t.Period.String(), "on", t.On.String(), "resume_after", t.ResumeAfter.String())
+	return t, nil
 }
 
 // ClearFault lets an operator leave FAULT after looking at it.
@@ -243,7 +299,7 @@ func (o *Scheduler) Admit(ctx context.Context) (release func(aborted bool), wait
 	pearl = PearlAbsent
 	var wait <-chan struct{}
 	switch {
-	case o.throttle != nil && o.preempt == nil:
+	case o.cfg.Throttle && o.throttle != nil && o.preempt == nil:
 		// Already throttled: a later request of the same burst waits for the same freeze.
 		// If the final thaw is under way, it is too late for that: freeze again.
 		if o.resuming {
@@ -440,8 +496,11 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 		return
 	}
 	for {
-		wait := o.cfg.ThrottlePeriod - o.cfg.ThrottleOn
-		if o.cfg.ThrottleOn <= 0 {
+		o.mu.Lock()
+		period, on, retune := o.cfg.ThrottlePeriod, o.cfg.ThrottleOn, o.retune
+		o.mu.Unlock()
+		wait := period - on
+		if on <= 0 {
 			wait = time.Hour // frozen throughout: nothing to do until the stretch ends
 		}
 		timer := time.NewTimer(wait)
@@ -449,6 +508,9 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 		case <-op.stop:
 			timer.Stop()
 			return
+		case <-retune:
+			timer.Stop()
+			continue // the operator changed the timing: a new period starts with the new values
 		case <-timer.C:
 		}
 		// One slice: thaw, let the miner queue its next rounds, freeze again.
@@ -457,10 +519,10 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 			o.lifecycle.Unlock()
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), o.cfg.PreemptionTimeout+o.cfg.ThrottleOn)
+		ctx, cancel := context.WithTimeout(context.Background(), o.cfg.PreemptionTimeout+on)
 		step, err := "thaw", o.pearl.Unpause(ctx)
 		if err == nil {
-			time.Sleep(o.cfg.ThrottleOn)
+			time.Sleep(on)
 			step, err = "refreeze", o.pearl.Pause(ctx)
 		}
 		cancel()
@@ -555,6 +617,12 @@ func (o *Scheduler) Tick() {
 	}
 	if o.throttle != nil {
 		if o.active > 0 || now.Before(o.holdUntil) {
+			if !o.cfg.Throttle {
+				// The operator switched to kill in the middle of FLOP work.
+				o.beginPreempt("preemption_kill")
+				o.setState(StatePreempt, "preemption_kill")
+				return
+			}
 			o.throttleIdle = time.Time{}
 			o.setState(StateThrottled, "flop_work")
 			return

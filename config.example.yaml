@@ -30,6 +30,8 @@ pearl:
   extra_args: []              # appended to the miner's command line
 
 scheduling:
+  # preemption and the three throttle_* settings can also be changed at run time, until the next
+  # restart: POST /admin/throttle, see docs/operations.md
   preemption: throttle        # what a FLOP request does to a mining Pearl: kill (default) or throttle
   idle_cooldown: 120s         # FLOP idle time before Pearl is started
   preemption_timeout: 2s      # longest a FLOP request waits for Pearl to be frozen or gone

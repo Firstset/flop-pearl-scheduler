@@ -34,7 +34,7 @@ A FLOP turn is often shorter than a scrape interval, so a gauge read at scrape t
 | --- | --- |
 | `pearl_start_total{result}` | `ok`, `failed`, `no_vram_headroom`, `dry_run` |
 | `pearl_start_to_cuda_seconds` | Histogram: start to CUDA context |
-| `pearl_stop_total{reason}` | Kills, by reason: `flop_work`, `kill_switch`, `shutdown`, `reconcile`, a health reason, ... |
+| `pearl_stop_total{reason}` | Kills, by reason: `flop_work`, `kill_switch`, `preemption_kill` (a switch to `kill` at run time), `shutdown`, `reconcile`, a health reason, ... |
 | `pearl_preemption_duration_seconds` | Histogram: kill to verified off the GPU |
 | `pearl_exit_total` | Times the container ended by itself |
 | `pearl_throttle_total`, `pearl_freeze_duration_seconds` | Throttle mode: freezes, and how long each took |
