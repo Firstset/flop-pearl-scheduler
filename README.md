@@ -14,7 +14,12 @@ It runs unattended: it recovers by itself after a restart of the host or of any 
 
 Measured on two FLOP miners (an RTX 5060 Ti with a small model, an RTX PRO 6000 Blackwell with Qwen3-14B filling the GPU) and with a local micro-benchmark. Details, conditions and what was not measured: [docs/benchmarks.md](docs/benchmarks.md).
 
-In `throttle` mode Pearl is frozen while FLOP is busy and thawed for `throttle_on` once per `throttle_period`. The default is 100 ms every 5 s. With `throttle_on: 0` there is no thaw, and Pearl stays frozen for the whole of the FLOP work.
+The two modes differ in what a FLOP request does to a mining Pearl:
+
+- **`kill`** removes the Pearl container. FLOP has the whole GPU, and Pearl is started again after FLOP has been idle for two minutes.
+- **`throttle`** freezes the Pearl container in place. It keeps its process, its GPU memory and its connection to the pool, and mines again 5 s after the last FLOP request.
+
+In `throttle` mode the scheduler can also thaw Pearl for a moment at regular intervals while FLOP is busy: for `throttle_on` once per `throttle_period`, by default 100 ms every 5 s. A thaw lets the miner answer its pool and keep about a tenth of its hashrate. It also slows the FLOP turn it falls into, when the model fills the GPU. A shorter `throttle_period` gives Pearl more hashrate and FLOP fewer tokens per second. With `throttle_on: 0` there is no thaw: FLOP gets the whole GPU, and Pearl stays frozen and silent for the whole of the FLOP work. [docs/design.md](docs/design.md#what-a-thaw-is-for) explains the trade and how to tune it.
 
 | | `kill` | `throttle`, 100 ms thaw every 5 s | `throttle`, no thaw (`throttle_on: 0`) |
 | --- | --- | --- | --- |
