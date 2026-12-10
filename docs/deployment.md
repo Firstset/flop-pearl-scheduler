@@ -13,7 +13,7 @@ We recommend the binary under systemd. The scheduler is in FLOP's inference path
 - A Pearl address and a pool.
 - Root. The scheduler uses the Docker socket and `nvidia-smi`.
 
-Go 1.23 or later is needed only where the binary is built, which does not have to be the miner.
+Go 1.23 or later is needed only to build the binary yourself, which does not have to happen on the miner. The binaries of a release need no Go.
 
 ## Values to collect
 
@@ -50,15 +50,16 @@ Enabling before step 3 would leave Pearl on the GPU during FLOP turns the schedu
 
 ## Way 1: binary under systemd
 
-Build on any machine with Go, or on the host:
+Download `flop-pearl-scheduler-linux-amd64` (or `-arm64`) and `SHA256SUMS` from the [latest release](https://github.com/Firstset/flop-pearl-scheduler/releases/latest). Or build them on any machine with Go, or on the host:
 
 ```bash
 make linux        # dist/flop-pearl-scheduler-linux-amd64, -arm64 and SHA256SUMS
 ```
 
-On the host, as root:
+On the host, as root, in a checkout of this repository:
 
 ```bash
+sha256sum -c SHA256SUMS --ignore-missing
 install -m 0755 flop-pearl-scheduler-linux-amd64 /usr/local/bin/flop-pearl-scheduler
 install -d /etc/flop-pearl-scheduler
 install -m 0600 config.example.yaml /etc/flop-pearl-scheduler/config.yaml   # then edit it
@@ -95,7 +96,8 @@ Without systemd, you have to start the script again after the host or the rental
 ## Way 3: container
 
 ```bash
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+VERSION=$(git describe --tags --always --dirty) \
+  docker compose -f deploy/docker/docker-compose.yml up -d --build
 docker logs -f flop-pearl-scheduler
 ```
 
@@ -135,6 +137,6 @@ To switch only Pearl off and keep the proxy: `pearl_enabled: false` and a restar
 
 ## Upgrading
 
-Replace the binary (or rebuild the image) and restart at a moment without a FLOP turn. A restart lets in-flight requests finish, then the proxy refuses connections for about a second. Pearl is removed at the stop and starts again after `idle_cooldown`.
+Replace the binary with the one from the new release (or rebuild the image) and restart at a moment without a FLOP turn. A restart lets in-flight requests finish, then the proxy refuses connections for about a second. Pearl is removed at the stop and starts again after `idle_cooldown`.
 
 After upgrading the FLOP worker or backend, check that the scheduler still sees the GPU work: [design.md](design.md#known-limits).

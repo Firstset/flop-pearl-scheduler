@@ -53,10 +53,11 @@ You need a Linux host with an NVIDIA GPU, Docker with the NVIDIA Container Toolk
 
 ### Binary with systemd
 
-```bash
-make linux                      # on any machine with Go 1.23+: dist/flop-pearl-scheduler-linux-amd64
+Download `flop-pearl-scheduler-linux-amd64` (or `-arm64`) and `SHA256SUMS` from the [latest release](https://github.com/Firstset/flop-pearl-scheduler/releases/latest). To build them yourself instead, run `make linux` on any machine with Go 1.23 or later.
 
-# on the miner host, as root
+```bash
+# on the miner host, as root, in a checkout of this repository
+sha256sum -c SHA256SUMS --ignore-missing
 install -m 0755 flop-pearl-scheduler-linux-amd64 /usr/local/bin/flop-pearl-scheduler
 install -d /etc/flop-pearl-scheduler
 install -m 0600 config.example.yaml /etc/flop-pearl-scheduler/config.yaml    # then edit it
@@ -71,7 +72,8 @@ On a host without systemd, [`deploy/script/run.sh`](deploy/script/run.sh) does w
 
 ```bash
 # config in /etc/flop-pearl-scheduler/config.yaml, with lock_file: /run/flop-pearl-scheduler/lock
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+VERSION=$(git describe --tags --always --dirty) \
+  docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
 The container runs with the host's network and PIDs, the Docker socket and `nvidia-smi` access, so it isolates nothing. We have tested it less than the binary; see [the differences](docs/deployment.md#way-3-container).
@@ -106,6 +108,17 @@ make bench     # proxy overhead
 ```
 
 The tests drive the state machine against a fake Pearl runtime and a fake clock, so they need no GPU and no Docker.
+
+### Releasing
+
+The version comes from the git tag: the build writes `git describe` into the binary, and `flop-pearl-scheduler -version` prints it. To release, tag a commit on `main` and push the tag:
+
+```bash
+git tag -a v0.2.0 -m v0.2.0
+git push origin v0.2.0
+```
+
+The [release workflow](.github/workflows/release.yml) runs the tests, builds the Linux binaries and publishes a GitHub release with them and their checksums.
 
 ## Status and limits
 

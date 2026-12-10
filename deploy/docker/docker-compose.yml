@@ -1,6 +1,10 @@
 # flop-pearl-scheduler as a container. From the repository root:
 #
-#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   VERSION=$(git describe --tags --always --dirty) \
+#     docker compose -f deploy/docker/docker-compose.yml up -d --build
+#
+# VERSION is what `flop-pearl-scheduler -version` and the log report. Without it the image
+# says `dev`.
 #
 # The container is not a sandbox: it holds the Docker socket, which is root on the host. It
 # is a way to ship and restart the binary. See docs/deployment.md before using it.
@@ -8,6 +12,8 @@ services:
   flop-pearl-scheduler:
     build:
       context: ../..
+      args:
+        VERSION: ${VERSION:-dev}
     image: flop-pearl-scheduler:local
     container_name: flop-pearl-scheduler
     restart: always
