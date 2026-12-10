@@ -1,0 +1,39 @@
+name: release
+
+# Pushing a tag such as v0.2.0 tests that commit, builds the static Linux binaries and
+# publishes a GitHub release with them:
+#
+#   git tag -a v0.2.0 -m v0.2.0 && git push origin v0.2.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: make test
+      - name: Build static Linux binaries
+        run: make linux VERSION="$TAG"
+      - name: Check that the binary reports the tag
+        run: test "$(./dist/flop-pearl-scheduler-linux-amd64 -version)" = "$TAG"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A tag with a hyphen, such as v0.2.0-rc.1, becomes a pre-release.
+        run: |
+          case "$TAG" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes $prerelease \
+            dist/flop-pearl-scheduler-linux-amd64 \
+            dist/flop-pearl-scheduler-linux-arm64 \
+            dist/SHA256SUMS
