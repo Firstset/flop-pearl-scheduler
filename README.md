@@ -14,13 +14,26 @@ It runs unattended: it recovers by itself after a restart of the host or of any 
 
 Measured on two FLOP miners (an RTX 5060 Ti with a small model, an RTX PRO 6000 Blackwell with Qwen3-14B filling the GPU) and with a local micro-benchmark. Details, conditions and what was not measured: [docs/benchmarks.md](docs/benchmarks.md).
 
-| | `kill` | `throttle` |
-| --- | --- | --- |
-| Proxy hop, every request | about 0.06 ms | about 0.06 ms |
-| Extra wait when Pearl is mining | 240 to 263 ms, once per burst | 23 to 42 ms, once per burst |
-| Slowdown of the FLOP turn itself | none: Pearl is gone | none measurable with a small model; 5 to 15% with a model that fills the GPU |
-| Pearl after the turn | restarted after a 120 s cooldown | full rate 5 s later, same process |
-| Pearl during the turn | off | about 10% of its hashrate |
+In `throttle` mode Pearl is frozen while FLOP is busy and thawed for `throttle_on` once per `throttle_period`. The default is 100 ms every 5 s. With `throttle_on: 0` there is no thaw, and Pearl stays frozen for the whole of the FLOP work.
+
+| | `kill` | `throttle`, 100 ms thaw every 5 s | `throttle`, no thaw (`throttle_on: 0`) |
+| --- | --- | --- | --- |
+| Proxy hop, every request | about 0.06 ms | about 0.06 ms | about 0.06 ms |
+| Extra wait when Pearl is mining, once per burst | 240 to 263 ms | 23 to 67 ms. About one freeze in seven took longer, up to 1.4 s | the same freeze |
+| Slowdown of the FLOP turn itself | none: Pearl is gone | none measurable with a small model. With a model that fills the GPU, 14 to 15% on a turn longer than the period | with a model that fills the GPU, the first turn of a burst is 0.03 to 0.67 s longer. After that, none |
+| Pearl during the turn | off | 10 to 12% of its hashrate | frozen: no hashrate, no answers to the pool |
+| Pearl after the turn | restarted after a 120 s cooldown | full rate 5 s later, same process | thawed 5 s later, same process |
+
+With no thaw, the only cost to FLOP is at the start of a burst: the freeze, and then the rounds Pearl had already queued on the GPU, 0.43 s in the median. Every later turn ran as fast as on a GPU without Pearl, to within two hundredths of a second, over ten minutes of continuous work. The price is the tenth of its hashrate that Pearl would keep while FLOP is busy. The pool tolerated a frozen miner for almost eleven minutes; a longer freeze was not tried.
+
+The throttle settings can be changed in the running scheduler, without a restart and without disturbing FLOP:
+
+```bash
+curl -s -X POST '127.0.0.1:9469/admin/throttle?throttle_on=0'      # no thaw while FLOP is busy
+curl -s -X POST '127.0.0.1:9469/admin/throttle?throttle_on=100ms'  # back to a 100 ms thaw per period
+```
+
+A change made this way lasts until the next restart. To keep it, write the same values in the config file: [docs/operations.md](docs/operations.md#changing-the-throttle-at-run-time).
 
 The scheduler itself uses no GPU. Its largest cost is sampling GPU use per process once a second for the metrics, which takes about 12% of one CPU core. You can slow the sampling down or switch it off.
 
