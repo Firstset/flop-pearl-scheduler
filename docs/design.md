@@ -73,7 +73,7 @@ In throttle mode step 2 is a freeze (`docker pause`, the cgroup freezer) and the
 | What a request waits for | Pearl killed and verified off the GPU: about 250 ms | Pearl frozen: 25 to 40 ms |
 | Pearl during the request | not on the GPU | frozen, keeps its process and VRAM, one short thaw per period |
 | Pearl after the request | restarted after `idle_cooldown` (120 s) | thawed after `throttle_resume_after` (5 s), same process |
-| Cost to a FLOP turn | the wait only | the wait, plus the rounds Pearl had queued and what each thaw queues: nothing measurable with a small model, 5 to 15% with a model that fills the GPU |
+| Cost to a FLOP turn | the wait only | the wait, plus the rounds Pearl had queued and what each thaw queues: nothing measurable with a small model, 5 to 15% with a model that fills the GPU and the default thaw |
 
 Choose `kill` when Pearl must not be on the GPU at all during FLOP work, when the VRAM it holds is needed, or when `docker pause` does not work on the host. Choose `throttle` when FLOP work comes often: Pearl then loses seconds per burst instead of minutes.
 
@@ -84,7 +84,7 @@ The freeze is the cgroup freezer, applied from outside, so the miner needs no su
 In throttle mode a frozen Pearl does nothing: it does not hash, and it does not read or answer what its pool sends. A thaw lets it run for `throttle_on` once per `throttle_period` while FLOP is busy. That buys two things:
 
 - **The miner stays in touch with its pool.** At each thaw it reads the pool's new tasks and submits what it has found. In ten minutes of continuous FLOP work with the default thaws it followed 17 task switches and had 2 shares accepted. Without thaws the pool hears nothing from the miner for the whole busy period. The pool we use kept the connection open through 10 min 46 s of that; a longer silence was not tried, and neither was what the miner does when a pool closes the connection.
-- **Pearl keeps a part of its hashrate.** When the miner wakes it queues a few rounds of GPU work, and the GPU finishes them after the process is frozen again. Each 100 ms thaw gave Pearl about half a second of GPU time. With the default settings that is 10 to 12% of the full hashrate.
+- **Pearl keeps a part of its hashrate.** When the miner wakes it queues a batch of GPU work, three rounds on the cards we use, and the GPU finishes it after the process is frozen again. Each 100 ms thaw gave Pearl about half a second of GPU time. With the default settings that is 10 to 12% of the full hashrate. A thaw long enough for the batch to finish lets the miner queue another one.
 
 The thaws are paid for by FLOP. The GPU work a thaw queues runs next to the FLOP turn. With a model that fills the GPU, each thaw made the turn 0.62 to 0.65 s longer. With a small model that leaves the GPU room, nothing was measurable.
 
@@ -92,32 +92,37 @@ The thaws are paid for by FLOP. The GPU work a thaw queues runs next to the FLOP
 
 Two settings shape the thaws. Both apply only while FLOP is busy, and both can be changed in the running scheduler: [operations.md](operations.md#changing-the-throttle-at-run-time).
 
-**`throttle_period` is the one that sets the trade.** It is the time from one thaw to the next, so it sets how many thaws there are. Each thaw gives Pearl about half a second of GPU time and takes a little more than that from FLOP, so:
+What they buy is close to a straight exchange. With a model that fills the GPU, each percentage point of its hashrate that Pearl keeps costs FLOP about 1.15 points of its tokens per second, however the time is cut into periods and thaws. So the question is how much of FLOP's speed to give away, and then which settings give that away reliably.
 
-- A shorter period means more hashrate for Pearl and fewer tokens per second for FLOP.
-- A longer period means the reverse, and longer gaps in which the pool hears nothing from the miner.
+**Keep `throttle_period` at 5 s and choose the share with `throttle_on`.** The miner queues its work in batches and queues the next one when the last has finished, so a longer thaw fits more batches. Measured with a model that fills the GPU, at a 5 s period:
 
-| `throttle_period`, with `throttle_on: 100ms` | Pearl's hashrate while FLOP is busy | FLOP's tokens per second, model fills the GPU |
-| --- | --- | --- |
-| `1s` | about 54% of full (measured, small model) | not measured. By the figures above FLOP would lose more than half |
-| `5s`, the default | 10 to 12% of full (measured) | 43.4 against 49.6 without Pearl: 12.5% lower (measured) |
-| `10s` | about 5% (estimate) | about 6% lower (estimate) |
-| `30s` | about 2% (estimate) | about 2% lower (estimate) |
-| any, with `throttle_on: 0` | 0 | the same as without Pearl, after the first turn of a busy period |
+| `throttle_on` | Batches per period | Pearl's hashrate while FLOP is busy | FLOP's tokens per second | A turn longer than the period takes |
+| --- | --- | --- | --- | --- |
+| `0` | none | 0 | 49.6, the same as without Pearl after the first turn of a busy period | the same |
+| `100ms` to `1s`, the default | 1 | 11 to 12% | 43.5 | 14% longer |
+| `1500ms` to `2s` | 2 | 23% | 36.5 | 36% longer |
+| `2500ms` to `3500ms` | 3 | 34 to 35% | 31.2 | 59% longer |
+| `4s` | 4 | 46% | 23.6 | 110% longer |
 
-The estimates divide the measured cost of one thaw by the period: about 0.55 s of GPU time for Pearl, about 0.63 s of a turn for FLOP. A turn shorter than the period is not slowed evenly: it is either untouched or about 0.7 s longer, depending on whether a thaw falls into it.
+- **The hashrate moves in steps**, one per batch. Within a step a longer thaw changes nothing, for Pearl or for FLOP.
+- **The speed FLOP loses is about linear in the hashrate Pearl keeps. The time a turn takes is not**: it is the inverse of the speed, so each step costs more time than the one before. Twice the hashrate of the default costs two and a half times its delay, four times the hashrate eight times.
+- **A turn shorter than the thaw** is either untouched or about twice as long, depending on whether it falls into the thaw.
+- **`0` means no thaws.** Pearl stays frozen from the first request of a busy period until `throttle_resume_after` after the last. FLOP gets the whole GPU: only the first turn of a busy period is slower, by 0.43 s in the median, while the GPU finishes what Pearl had queued. Pearl has no hashrate and gives its pool no answer for that time.
 
-**`throttle_on` is the length of one thaw, and it is mostly a switch.**
+**Do not shorten `throttle_period` to get more hashrate.** A shorter period reaches the same hashrates at the same cost to FLOP, and no higher ones. It has two faults of its own:
 
-- `0` means no thaws. Pearl stays frozen from the first request of a busy period until `throttle_resume_after` after the last. FLOP gets the whole GPU: only the first turn of a busy period is slower, by 0.43 s in the median, while the GPU finishes what Pearl had queued. Pearl has no hashrate and gives its pool no answer for that time.
-- `100ms`, the default, was long enough for the miner to follow its pool and queue its rounds.
-- A longer thaw did not bring more hashrate: 300 ms gave the same as 100 ms at a 1 s period, because the miner queues the same rounds when it wakes. To change the throttled hashrate, change `throttle_period`. What a longer thaw costs FLOP was not measured, and neither was a thaw shorter than 100 ms.
+- **The freeze fails.** At periods of 1.5 s and shorter a `docker pause` or `unpause` missed its deadline in 7 of 12 runs of about 3.5 minutes. The scheduler then kills Pearl, and Pearl is off for the rest of the busy period and the `idle_cooldown` after it. At 2 s and longer it did not happen.
+- **The result is erratic.** With a 100 ms thaw, a period of 1.5 s gave 37% of the hashrate, and 1 s and 2 s both about 28%. It depends on how the period falls against the length of a batch.
+
+A longer period than 5 s lowers the hashrate below the first step, with longer gaps in which the pool hears nothing from the miner. By the cost of one thaw, about 0.55 s of GPU time for Pearl and 0.63 s of a turn for FLOP, a 10 s period would leave Pearl about 5% and cost FLOP about 6%. This is an estimate.
+
+With a small model that leaves the GPU room, the picture is different. A batch is finished long before the thaw ends, so the thaw length did not matter there: 300 ms gave the same hashrate as 100 ms, about 54% at a 1 s period, and no slowdown of the FLOP turn was measurable. Longer thaws at a 5 s period were not measured on such a miner.
 
 `throttle_on` must be shorter than `throttle_period`.
 
-How much the choice matters depends on how busy FLOP is, because Pearl mines at its full rate whenever FLOP is idle. On the miner in the [README's dashboard](../README.md#dashboard) FLOP had the GPU for 4.8% of the time. A tenth of the hashrate during that time is about half a percent of what Pearl hashes over the whole period. On such a miner `throttle_on: 0` costs Pearl little and spares FLOP the slowdown, as long as the busy periods stay within what the pool tolerates. The thaws earn their cost on a miner whose busy periods are long: there they keep the miner in touch with its pool, and the tenth of the hashrate adds up.
+How much the choice matters depends on how busy FLOP is, because Pearl mines at its full rate whenever FLOP is idle. On the miner in the [README's dashboard](../README.md#dashboard) FLOP had the GPU for 4.8% of the time. Raising Pearl from 11% to 46% of its hashrate during that time adds less than 2% to what it hashes over the whole period, and makes every FLOP turn twice as long. A client that waits a fixed time for a turn then gives up on turns it would have been served: we saw one give up after 60 s. On such a miner the default, or `throttle_on: 0`, is the better trade. A longer thaw earns its cost only where FLOP is busy for most of the time and a second of the GPU pays more from Pearl than from FLOP.
 
-All figures, and the conditions they were measured under, are in [benchmarks.md](benchmarks.md#thaws-or-none).
+All figures, and the conditions they were measured under, are in [benchmarks.md](benchmarks.md#a-longer-thaw).
 
 ## Decisions
 
@@ -136,4 +141,5 @@ All figures, and the conditions they were measured under, are in [benchmarks.md]
 - **A finished request can be counted as aborted** when the client closes the connection at the moment the response ends. It costs one `cancel_hold` of Pearl time.
 - **Responses are assumed to end.** A request holds the GPU for FLOP until its response body is finished.
 - **The interface it relies on is FLOP's internal one.** We checked the proxy position against the FLOP worker and backend versions in [benchmarks.md](benchmarks.md). If a later version sends GPU work some other way, the scheduler does not see it. After a FLOP upgrade, check that every request in the backend's log is also a `flop request` line in the scheduler's log.
+- **Frequent thaws can cost Pearl a kill.** A freeze or thaw that misses its deadline falls back to the kill, and Pearl is off until FLOP has been idle for `idle_cooldown`. At a 5 s period it is rare: we saw it once in two days of normal operation. At periods of 1.5 s and shorter it happened every few minutes: [benchmarks.md](benchmarks.md#shorter-periods). The scheduler does not retry a slow freeze.
 - **Pearl economics under interruption are not established.** We have not compared shares and payout under frequent kills or freezes with an uninterrupted run.
