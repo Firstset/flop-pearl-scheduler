@@ -62,22 +62,25 @@ Both secret files are read at every check, so a rotated secret is picked up with
 | `slow_health_interval` | `15s` | Backend `/health` and worker liveness. Stale after four intervals |
 | `gpu_sample_interval` | `1s` | GPU use per process, for the metrics only. `0` switches it off |
 | `gpu_card_interval` | `5s` | Pause between readings of the whole card (2 s each: power and activity), for the metrics only. `0` switches it off |
-| `throttle_period` | `5s` | Throttle: time from one thaw to the next while FLOP is busy. Shorter gives Pearl more hashrate and FLOP fewer tokens per second |
-| `throttle_on` | `100ms` | Throttle: length of each thaw. `0` means no thaws: Pearl stays frozen for as long as FLOP is busy. Must be shorter than `throttle_period` |
+| `throttle_period` | `5s` | Throttle: time from one thaw to the next while FLOP is busy. Leave it at 5 s: at 1.5 s and shorter the freeze fails every few minutes and Pearl is killed |
+| `throttle_on` | `100ms` | Throttle: length of each thaw. `0` means no thaws: Pearl stays frozen for as long as FLOP is busy. Longer gives Pearl more hashrate and FLOP fewer tokens per second, in steps. Must be shorter than `throttle_period` |
 | `throttle_resume_after` | `5s` | Throttle: FLOP idle time before Pearl is thawed for good and mines at its full rate again |
 
 ### The throttle settings
 
 The three `throttle_*` settings apply with `preemption: throttle` only. While FLOP is busy Pearl is frozen, and a thaw lets it run for `throttle_on` once per `throttle_period`. With the defaults that is 100 ms every 5 s.
 
-A thaw keeps the miner in touch with its pool and keeps a part of its hashrate, and it slows the FLOP turn it falls into. With a model that fills the GPU we measured:
+A thaw keeps the miner in touch with its pool and keeps a part of its hashrate, and it slows the FLOP turn it falls into. With a model that fills the GPU and `throttle_period: 5s` we measured:
 
-| | Pearl while FLOP is busy | FLOP |
+| `throttle_on` | Pearl while FLOP is busy | FLOP |
 | --- | --- | --- |
-| `throttle_period: 5s`, `throttle_on: 100ms` | 10 to 12% of its hashrate; follows the pool's tasks and submits shares | 12.5% fewer tokens per second |
-| `throttle_on: 0` | no hashrate, no answer to the pool | the same tokens per second as without Pearl, after the first turn of a busy period |
+| `0` | no hashrate, no answer to the pool | the same tokens per second as without Pearl, after the first turn of a busy period |
+| `100ms`, the default | 11% of its hashrate; follows the pool's tasks and submits shares | 12% fewer tokens per second; a long turn takes 14% longer |
+| `1500ms` | 23% | 26% fewer; 36% longer |
+| `2500ms` | 35% | 37% fewer; 59% longer |
+| `4s` | 46% | 52% fewer; 110% longer |
 
-A shorter `throttle_period` moves the balance towards Pearl, a longer one towards FLOP. A longer `throttle_on` does not bring more hashrate. [design.md](design.md#what-a-thaw-is-for) explains why, and gives the figures for other periods.
+The hashrate moves in these steps and not smoothly, and each point of it costs FLOP a little more than a point of its speed. Choose the share with `throttle_on` and leave `throttle_period` alone: a shorter period buys nothing more and makes the freeze fail. With a small model that leaves the GPU room, the thaw length made no difference and a turn was not slowed measurably. [design.md](design.md#tuning-the-thaws) explains why.
 
 ## Command line
 

@@ -47,6 +47,7 @@ scheduling:
   # Throttle mode: while FLOP is busy Pearl is frozen and thawed for throttle_on once per throttle_period.
   # A thaw keeps the miner in touch with its pool and keeps a part of its hashrate; it slows the FLOP turn
   # it falls into. See "Tuning the thaws" in docs/design.md.
-  throttle_period: 5s         # time from one thaw to the next: shorter gives Pearl more hashrate and FLOP fewer tokens per second
-  throttle_on: 100ms          # length of each thaw; 0 means no thaws: all of the GPU for FLOP, no hashrate and no answer to the pool
+  throttle_period: 5s         # time from one thaw to the next; leave it at 5s: at 1.5s and shorter the freeze fails and Pearl is killed
+  throttle_on: 100ms          # length of each thaw; longer gives Pearl more hashrate and FLOP fewer tokens per second, in steps;
+                              # 0 means no thaws: all of the GPU for FLOP, no hashrate and no answer to the pool
   throttle_resume_after: 5s   # FLOP idle time before Pearl is thawed for good
