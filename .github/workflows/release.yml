@@ -1,7 +1,7 @@
 name: release
 
 # Pushing a tag such as v0.2.0 tests that commit, builds the static Linux binaries and
-# publishes a GitHub release with them:
+# publishes a GitHub release with them and the install script:
 #
 #   git tag -a v0.2.0 -m v0.2.0 && git push origin v0.2.0
 on:
@@ -36,4 +36,5 @@ jobs:
           gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes $prerelease \
             dist/flop-pearl-scheduler-linux-amd64 \
             dist/flop-pearl-scheduler-linux-arm64 \
-            dist/SHA256SUMS
+            dist/SHA256SUMS \
+            deploy/install.sh

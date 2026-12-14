@@ -56,7 +56,18 @@ This is a miner in `throttle` mode over about 100 minutes. Pearl (orange) had th
 
 You need a Linux host with an NVIDIA GPU, Docker with the NVIDIA Container Toolkit, and a running FLOP miner (worker and backend containers). The full procedure, including the order that keeps FLOP safe during the rollout, is in [docs/deployment.md](docs/deployment.md).
 
-### Binary with systemd
+### Install script
+
+On the miner host, as root:
+
+```bash
+curl -fsSL https://github.com/Firstset/flop-pearl-scheduler/releases/latest/download/install.sh -o install.sh
+bash install.sh --pearl-address prl1...
+```
+
+The script checks the host, downloads the latest release and verifies its checksum, writes a config file with the values it can read from the host, starts the scheduler under systemd (or the run script where there is no systemd) in `dry_run`, and checks that it is healthy. Run again later, it upgrades: it backs up what is there, waits for a moment without a FLOP request, and puts the old version back when the new one fails its checks. `bash install.sh --check` only runs the checks. Details: [docs/deployment.md](docs/deployment.md#the-install-script).
+
+### Binary with systemd, by hand
 
 Download `flop-pearl-scheduler-linux-amd64` (or `-arm64`) and `SHA256SUMS` from the [latest release](https://github.com/Firstset/flop-pearl-scheduler/releases/latest). To build them yourself instead, run `make linux` on any machine with Go 1.23 or later.
 
@@ -123,7 +134,7 @@ git tag -a v0.2.0 -m v0.2.0
 git push origin v0.2.0
 ```
 
-The [release workflow](.github/workflows/release.yml) runs the tests, builds the Linux binaries and publishes a GitHub release with them and their checksums.
+The [release workflow](.github/workflows/release.yml) runs the tests, builds the Linux binaries and publishes a GitHub release with them, their checksums and the install script.
 
 ## Status and limits
 
