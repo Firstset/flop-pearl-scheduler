@@ -2,6 +2,8 @@
 
 You can run the scheduler on a FLOP miner host in three ways: as a binary under systemd, as a binary under the run script where there is no systemd, or as a container. The steps around them are the same.
 
+For the first two ways, [the install script](#the-install-script) does the installation, steps 1 and 2 of the rollout, and later the upgrades.
+
 We recommend the binary under systemd. The scheduler is in FLOP's inference path and controls Docker, so it gains nothing from being a container. The Docker socket is root on the host either way, and a host process survives a Docker restart.
 
 ## What the host needs
@@ -47,6 +49,60 @@ The order matters. While the worker still talks to the backend directly, the sch
 6. **Check that Pearl hashes.** `docker logs --tail 20 pearl-miner` should show a hashrate. The state `PEARL_MINING` alone does not prove it; see [operations.md](operations.md#troubleshooting).
 
 Enabling before step 3 would leave Pearl on the GPU during FLOP turns the scheduler cannot see.
+
+## The install script
+
+[`deploy/install.sh`](../deploy/install.sh) installs or upgrades the binary, the config file, and the systemd unit or, where there is no systemd, the run script. The releases after v0.1.0 include it. On the miner host, as root:
+
+```bash
+curl -fsSL https://github.com/Firstset/flop-pearl-scheduler/releases/latest/download/install.sh -o install.sh
+bash install.sh --check                      # only the pre-checks; changes nothing
+bash install.sh --pearl-address prl1...      # install and start in dry_run
+```
+
+What it does, in this order:
+
+1. **Pre-checks.** The host: root, Linux, Docker, `nvidia-smi`, a GPU. Then the config file against the host: the new binary accepts it, `gpu_uuid` is a GPU of this host, the backend container runs, the two secret files are there, the worker answers, the `listen` address is on this host, the ports are free, and the Pearl image is there (a warning in `dry_run`, a failure in `enabled`). Before a restart it waits until FLOP has no request in flight, for up to `--wait-idle` seconds (120 by default).
+2. **Backup.** Before a file is changed or the scheduler is restarted, the config file, the binary, the unit and the run script are copied to `/var/backups/flop-pearl-scheduler/<UTC time>/`, readable by root only. The script does not delete old backups.
+3. **Install.** The release is downloaded and checked against its `SHA256SUMS`. An existing config file is never changed.
+4. **Start**, or restart when the binary, the unit or the run script changed.
+5. **Post-checks**, which are step 2 of the rollout: the service is up, `/readyz` reports a healthy state with `DockerOK`, `GPUOK`, `BackendOK` and `WorkerAlive` true, the backend's `/health` answers through the proxy, and the scheduler is still up a few seconds later.
+
+What happens when a check fails:
+
+| | |
+| --- | --- |
+| A pre-check fails on a host that has the scheduler | Nothing is changed. `--force` goes on |
+| A pre-check fails on a new host | The files are installed, so that there is a config file to edit; the scheduler is not started. Fix the file or the host and run the script again |
+| The post-checks fail after an upgrade | The binary, the unit and the run script of the backup are put back and the scheduler is restarted. `--no-rollback` keeps the new files |
+| The post-checks fail after the first start | The scheduler is left running, in `dry_run`: it starts no Pearl while a health gate fails. `/readyz` and the log say which gate |
+
+On a new host the script writes the config file from [`config.example.yaml`](../config.example.yaml), in `mode: dry_run`, with what it can read from the host:
+
+| Setting | Where the value comes from | Option to set it |
+| --- | --- | --- |
+| `gpu_uuid` | The GPU, when the host has one | `--gpu-uuid` |
+| `flop.backend_container` | The running container with `backend` in its name, when there is one | `--backend-container` |
+| `listen` | The gateway of the backend container's Docker network, port 8001 | `--listen` |
+| `pearl.worker` | The host name | `--pearl-worker` |
+| `pearl.address` | | `--pearl-address` |
+
+Everything else keeps the example's value, the paths of the two secret files included. When they are different on your host, the pre-checks say so: edit `/etc/flop-pearl-scheduler/config.yaml` and run the script again. Check `listen` in any case: it has to be an address the worker's container reaches.
+
+The script never changes `mode`, never touches the worker or the backend, and never pulls the Pearl image. Steps 3 to 6 of the rollout stay yours. After an edit of the config file, such as `mode: enabled` in step 5, `bash install.sh --restart` restarts the scheduler with the same checks before and after.
+
+Other options: `--version v0.2.0` installs that release instead of the latest; `--binary FILE` installs a binary you built, from a checkout of this repository; `--no-start` installs the files and starts nothing. `bash install.sh --help` lists them all.
+
+To go back to a backup by hand, at a moment without a FLOP turn:
+
+```bash
+b=/var/backups/flop-pearl-scheduler/<UTC time>
+install -m 0755 $b/flop-pearl-scheduler /usr/local/bin/flop-pearl-scheduler
+install -m 0600 $b/config.yaml /etc/flop-pearl-scheduler/config.yaml
+systemctl restart flop-pearl-scheduler
+```
+
+The script does not set up the container of way 3.
 
 ## Way 1: binary under systemd
 
@@ -136,6 +192,8 @@ The scheduler is in FLOP's inference path once the worker points at it. To remov
 To switch only Pearl off and keep the proxy: `pearl_enabled: false` and a restart, or `POST /admin/pearl?enabled=false` until the next restart.
 
 ## Upgrading
+
+Run [the install script](#the-install-script) again: it backs up the installation, waits for a moment without a FLOP request, and puts the old version back when the new one fails its checks. Or by hand:
 
 Replace the binary with the one from the new release (or rebuild the image) and restart at a moment without a FLOP turn. A restart lets in-flight requests finish, then the proxy refuses connections for about a second. Pearl is removed at the stop and starts again after `idle_cooldown`.
 

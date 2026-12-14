@@ -25,7 +25,9 @@ jobs:
       - name: Check the example config
         run: ./dist/flop-pearl-scheduler-linux-amd64 -check-config -config config.example.yaml
       - name: Shell syntax
-        run: bash -n deploy/script/run.sh
+        run: bash -n deploy/script/run.sh && bash -n deploy/install.sh
+      - name: shellcheck
+        run: shellcheck deploy/script/run.sh deploy/install.sh
   docker:
     runs-on: ubuntu-latest
     steps:
