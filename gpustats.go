@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// GPU use per process, for the operator's charts only. Nothing here feeds the state machine:
-// utilization says nothing about work that has not started yet, and a failing sample
-// must not stop Pearl. That is why this is a loop of its own and not part of FastHealth.
+// GPU use per process, for the operator's charts. Utilization says nothing about work that has
+// not started yet, and a failing sample must not stop Pearl, so this is a loop of its own and
+// not part of FastHealth. One figure does reach the state machine, and only to stop Pearl:
+// the backend's own activity, see Scheduler.NoteBackendActivity.
 
 // procSample is one row of `nvidia-smi pmon`.
 type procSample struct {
@@ -200,6 +201,9 @@ type gpuStats struct {
 	card     sampleClock
 	owners   pidOwners
 	ownerTTL time.Duration
+	// onFLOP gets the backend's share of GPU time in each sample, in percent. This is the one
+	// place a sample reaches the state machine: see Scheduler.NoteBackendActivity.
+	onFLOP func(pct float64)
 }
 
 // sampleClock gives the time a sample stands for: the time since the one before, but maxGap
@@ -308,7 +312,11 @@ func sampleProcesses(ctx context.Context, g *nvidiaGPU, pearlContainer string, s
 		}
 		s.owners = pidOwners{flop: flop, pearl: pearl, at: now}
 	}
-	s.recordProcesses(now, byOwner(rows, s.owners.flop, s.owners.pearl))
+	use := byOwner(rows, s.owners.flop, s.owners.pearl)
+	s.recordProcesses(now, use)
+	if s.onFLOP != nil {
+		s.onFLOP(use[procFLOP].sm)
+	}
 	return nil
 }
 

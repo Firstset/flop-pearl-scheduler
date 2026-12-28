@@ -6,11 +6,11 @@ On `admin_listen` (`127.0.0.1:9469`):
 
 | Endpoint | |
 | --- | --- |
-| `GET /readyz` | The state as JSON: state, active requests, whether Pearl is up or throttled, the kill switch, the fault, and the last health readings. 503 in `UNKNOWN_SAFE_MODE` and `FAULT` |
+| `GET /readyz` | The state as JSON: state, active requests, whether Pearl is up or throttled, the kill switch and whether an operator set it (`pearl_off_by_operator`), the fault, why FLOP has the GPU (`gpu_busy`), the processes of neither container on the GPU (`gpu_processes`), and the last health readings. 503 in `UNKNOWN_SAFE_MODE` and `FAULT` |
 | `GET /healthz` | 200 while the process runs |
 | `GET /metrics` | Prometheus text format: [metrics.md](metrics.md) |
-| `POST /admin/pearl?enabled=true\|false` | The kill switch. `false` kills Pearl and keeps it off; the proxy stays up. Lasts until the next restart, which reads `pearl_enabled` from the config file again |
-| `POST /admin/clear-fault` | Leave `FAULT` after looking at it |
+| `POST /admin/pearl?enabled=true\|false` | The kill switch. `false` kills Pearl and keeps it off; the proxy stays up. A switch-off is written to the `state_file` and outlasts a restart, whatever `pearl_enabled` in the config file says, until `enabled=true` is posted. `enabled=true` lasts until the next restart, which reads the config file again |
+| `POST /admin/clear-fault` | Leave `FAULT` after looking at it. A restart does not leave it |
 | `GET /admin/throttle` | The throttle settings in force, as JSON |
 | `POST /admin/throttle?preemption=kill\|throttle&throttle_period=5s&throttle_on=100ms&throttle_resume_after=5s` | Change them without a restart: [below](#changing-the-throttle-at-run-time) |
 
@@ -60,6 +60,11 @@ JSON lines on standard output. The ones to know:
 | `flop health`, `local telemetry` | A failing health gate, with the detail |
 | `admission budget spent before Pearl was confirmed frozen or gone; forwarding` | A request waited the whole `preemption_timeout`. Look at what kept Pearl on the GPU |
 | `Pearl release not verified` | The stop could not be verified within `release_deadline`: `FAULT` |
+| `GPU work outside the proxy: a compute process of neither container` | A process that is neither the backend's nor Pearl's is on the GPU, with its `pids`. FLOP's GPU measurement looks like this. Pearl is frozen without thaws, or killed, until `foreign_work_hold` after it has gone |
+| `the backend is working and no request came through the proxy` | The worker reaches the backend some other way. Check its `OPENAI_BASE_URL` |
+| `proxy listener closed`, `proxy listening` | The proxy followed the backend's own port: closed while the model is not loaded |
+| `restored from the state file` | At start: a fault or an operator's switch-off from the run before is in force again |
+| `state file not written` | A fault or switch-off will not outlast a restart. Once per cause; it is tried again every half second |
 
 ## FAULT
 
@@ -68,7 +73,8 @@ The scheduler is in `FAULT` when a stop of Pearl could not be verified, or when 
 1. `curl -s 127.0.0.1:9469/readyz | jq .fault`
 2. `pearl_release_not_verified`: look for what is on the GPU besides the backend, with `nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv` and `docker ps -a`. A process that is neither the backend's nor Pearl's keeps every stop from being verified.
 3. `pearl_start_failed`: `docker logs pearl-miner` if the container is still there, and the `Pearl start failed` lines in the scheduler's log. A missing image is the usual cause, because the scheduler does not pull.
-4. When the cause is gone: `POST /admin/clear-fault`.
+4. `state_file_unreadable`: the `state_file` exists and could not be read or parsed, so whether the run before ended in a fault is unknown. Look at the file; clearing the fault writes a new one.
+5. When the cause is gone: `POST /admin/clear-fault`. Restarting the scheduler does not clear a fault.
 
 ## Troubleshooting
 
@@ -77,6 +83,11 @@ The scheduler is in `FAULT` when a stop of Pearl could not be verified, or when 
 | Exits at start with `backend address unknown at start` | The backend container is not running, or `flop.backend_container` is not its name. At boot this is normal until Docker has started the backend; the supervisor retries |
 | Exits at start with `another scheduler holds the lock` | One is already running for this GPU. Never start a second one by hand in `enabled` mode; use `-check-config` to test a config file |
 | Stays in `UNKNOWN_SAFE_MODE` | A health gate fails. `/readyz` shows which: `DockerOK`, `GPUOK`, `BackendOK`, `WorkerAlive`, and `Detail` has the error. `flop_worker_not_alive` with a 401 is the wrong token file |
+| Stays in `UNKNOWN_SAFE_MODE` with `gpu_processes_unknown` | The list of compute processes fails: `nvidia-smi --query-compute-apps=pid`, or `docker top` of the two containers |
+| `FLOP_BUSY` or `PEARL_THROTTLED` with no request, for a long time | `gpu_busy` in `/readyz` says why. `gpu_work_outside_proxy`: `gpu_processes` lists the PIDs; something other than the backend and Pearl is on the GPU. `backend_busy_outside_proxy`: the worker does not call the proxy. `gpu_renewal_draining`: the worker drains for a GPU measurement, for up to 30 minutes |
+| Pearl stays off after a restart, `pearl_enabled: true` in the config file | `pearl_off_by_operator` in `/readyz`: it was switched off at the admin endpoint. `POST /admin/pearl?enabled=true` |
+| The worker logs `GPU probe shadow entry skipped because backend may already be loaded` | Its backend address answered while the model was not loaded. Check `flop.follow_backend_port` and the `proxy listener closed` line |
+| The worker cannot connect to the proxy (`ECONNREFUSED`) | The backend's own port is closed: the proxy follows it. Look at the backend |
 | `PEARL_MINING`, but no hashrate in the miner's log and the GPU draws idle power | The miner did not get the VRAM for its workload and retries for ever. The gate `min_free_vram_mib` is checked before the start and cannot see this. Free more VRAM on the backend's side, or give the miner a smaller workload through `pearl.extra_args`; until then set `pearl_enabled: false` |
 | `IDLE_COOLDOWN` for ever, log says `not starting Pearl: VRAM headroom` | Less than `min_free_vram_mib` is free next to the FLOP model |
 | The worker's turns fail with connection refused | The scheduler is down and the worker points at it. Start it, or take it out of the path: [deployment.md](deployment.md#taking-it-out) |

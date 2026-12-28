@@ -40,6 +40,7 @@ func benchProxy(tb testing.TB, backend *httptest.Server) *httptest.Server {
 		FastStaleAfter: time.Hour, SlowStaleAfter: time.Hour}, &fakePearl{}, &fakePearl{}, log, m)
 	o.SetFast(FastHealth{At: time.Now(), DockerOK: true, GPUOK: true})
 	o.SetSlow(SlowHealth{At: time.Now(), BackendOK: true, WorkerAlive: true})
+	o.SetProcs(ProcsHealth{At: time.Now(), OK: true})
 	o.Tick()
 	srv := httptest.NewServer(newProxyHandler(func() *url.URL { return u }, []string{"/health"}, o, m, log))
 	tb.Cleanup(srv.Close)

@@ -7,6 +7,7 @@ listen: 172.18.0.1:8001       # the proxy. Here: the gateway of the FLOP Compose
 admin_listen: 127.0.0.1:9469  # metrics, health, kill switch: keep it on loopback
 # metrics_listen: 127.0.0.1:9470  # optional: /metrics only, for a scraper that must not reach the kill switch
 # lock_file: /run/flop-pearl-scheduler.lock
+# state_file: /var/lib/flop-pearl-scheduler/state.json  # a fault and a kill switch set at the admin endpoint, kept across restarts
 # docker_socket: /var/run/docker.sock
 gpu_uuid: GPU-00000000-0000-0000-0000-000000000000  # nvidia-smi --query-gpu=uuid --format=csv,noheader
 
@@ -20,6 +21,7 @@ flop:
   require_worker_alive: true
   passthrough_get: [/health]  # GET paths that are not GPU work; every other request counts as GPU work
   min_free_vram_mib: 600      # free VRAM required before Pearl is started
+  follow_backend_port: true   # the proxy listens only while the backend's own port does; the worker's GPU measurement needs it
 
 pearl:
   image: pearlfortune/pearl-miner:v2.4.1  # pin a version, better a digest; pull it beforehand, the scheduler never pulls
@@ -44,6 +46,10 @@ scheduling:
   slow_health_interval: 15s   # backend /health and worker liveness
   gpu_sample_interval: 1s     # GPU use per process, for the metrics only; 0 switches it off
   gpu_card_interval: 5s       # pause between readings of the whole card (2 s each: power and activity); 0 switches it off
+  # GPU work that does not pass the proxy, such as FLOP's GPU measurement: see "GPU work the proxy does not see" in docs/design.md
+  gpu_process_interval: 1s    # how often the processes on the GPU are listed
+  foreign_work_hold: 30s      # how long such work is taken to last after its process has left the GPU
+  outside_work_pct: 10        # backend GPU activity (percent) that means FLOP works past the proxy; 0 switches the check off
   # Throttle mode: while FLOP is busy Pearl is frozen and thawed for throttle_on once per throttle_period.
   # A thaw keeps the miner in touch with its pool and keeps a part of its hashrate; it slows the FLOP turn
   # it falls into. See "Tuning the thaws" in docs/design.md.

@@ -28,6 +28,7 @@ type fakePearl struct {
 	pauses    int
 	unpauses  int
 	pauseErr  error
+	other     []int // compute processes of neither container: a GPU measurement
 }
 
 func (f *fakePearl) Pause(context.Context) error {
@@ -85,13 +86,24 @@ func (f *fakePearl) Running(context.Context) (bool, error) {
 	return f.running, nil
 }
 func (f *fakePearl) Remove(context.Context) error { return nil }
-func (f *fakePearl) ForeignPIDs(context.Context) ([]int, error) {
+func (f *fakePearl) Procs(context.Context) (GPUProcs, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	p := GPUProcs{Other: append([]int(nil), f.other...)}
 	if f.running {
-		return []int{4242}, nil
+		p.Pearl = []int{4242}
 	}
-	return nil, nil
+	return p, nil
+}
+
+// measure puts a process of neither container on the GPU, or takes it off.
+func (f *fakePearl) measure(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.other = nil
+	if on {
+		f.other = []int{777}
+	}
 }
 func (f *fakePearl) counts() (starts, kills int, running bool) {
 	f.mu.Lock()
@@ -105,12 +117,15 @@ type harness struct {
 	p     *fakePearl
 	clock time.Time
 	mu    sync.Mutex
+
+	draining bool // what the worker's gpuRenewal says
 }
 
 func newHarness(t *testing.T, mut func(*Settings)) *harness {
 	cfg := Settings{IdleCooldown: 10 * time.Second, PreemptionTimeout: time.Second, ReleaseDeadline: 300 * time.Millisecond,
 		CancelHold: 60 * time.Second, StartTimeout: time.Second, StartBackoff: 5 * time.Second, MaxStartAttempts: 3,
-		FastStaleAfter: 10 * time.Second, SlowStaleAfter: 60 * time.Second, RequireWorkerAlive: true, MinFreeMiB: 600}
+		FastStaleAfter: 10 * time.Second, SlowStaleAfter: 60 * time.Second, RequireWorkerAlive: true, MinFreeMiB: 600,
+		ForeignHold: 30 * time.Second, OutsideWorkPct: 10, OutsideWorkSamples: 5}
 	if mut != nil {
 		mut(&cfg)
 	}
@@ -127,7 +142,9 @@ func (h *harness) advance(d time.Duration) { h.mu.Lock(); h.clock = h.clock.Add(
 func (h *harness) healthy() {
 	_, _, running := h.p.counts()
 	h.o.SetFast(FastHealth{At: h.o.now(), DockerOK: true, GPUOK: true, PearlRunning: running, FreeMiB: 1800})
-	h.o.SetSlow(SlowHealth{At: h.o.now(), BackendOK: true, WorkerAlive: true})
+	h.o.SetSlow(SlowHealth{At: h.o.now(), BackendOK: true, WorkerAlive: true, RenewalDraining: h.draining})
+	p, _ := h.p.Procs(context.Background())
+	h.o.SetProcs(ProcsHealth{At: h.o.now(), OK: true, Other: p.Other})
 }
 
 // settle ticks until the state stops being transitional.
@@ -408,10 +425,11 @@ func TestNoVRAMHeadroomNoStart(t *testing.T) {
 	}
 }
 
-func TestWorkerAlive(t *testing.T) {
+func TestWorkerStatus(t *testing.T) {
 	cases := map[string]struct {
-		handler http.HandlerFunc
-		ok      bool
+		handler  http.HandlerFunc
+		ok       bool
+		draining bool
 	}{
 		"diagnostics answer": {func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Authorization") != "Bearer tok" {
@@ -419,18 +437,24 @@ func TestWorkerAlive(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"schema":"flop.session-diagnostics.v1","capacity":50}`)
-		}, true},
-		"endpoint removed":  {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }, false},
-		"other JSON on 200": {func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"ok":true}`) }, false},
-		"no answer in time": {func(w http.ResponseWriter, _ *http.Request) { time.Sleep(300 * time.Millisecond) }, false},
+		}, true, false},
+		"draining for a GPU measurement": {func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprint(w, `{"schema":"flop.session-diagnostics.v1","gpuRenewal":{"due":true,"draining":true,"postponements":2,"lastAnswer":null}}`)
+		}, true, true},
+		"endpoint removed":  {func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }, false, false},
+		"other JSON on 200": {func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"ok":true}`) }, false, false},
+		"no answer in time": {func(w http.ResponseWriter, _ *http.Request) { time.Sleep(300 * time.Millisecond) }, false, false},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(c.handler)
 			defer srv.Close()
-			err := workerAlive(context.Background(), srv.URL, "tok", 100*time.Millisecond)
-			if (err == nil) != c.ok {
-				t.Fatalf("workerAlive error = %v, want ok = %v", err, c.ok)
+			r, err := workerStatus(context.Background(), srv.URL, "tok", 100*time.Millisecond)
+			if (err == nil) != c.ok || r.Draining != c.draining {
+				t.Fatalf("workerStatus = %+v, %v; want ok = %v, draining = %v", r, err, c.ok, c.draining)
+			}
+			if c.draining && (!r.Due || r.Postponements != 2) {
+				t.Fatalf("gpuRenewal not read: %+v", r)
 			}
 		})
 	}

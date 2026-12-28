@@ -14,7 +14,7 @@ Out of scope: unloading or restarting the FLOP model to make room for Pearl, cha
 
 ## How it sees FLOP's GPU work
 
-The FLOP worker reaches its inference backend through one HTTP endpoint, the worker's `OPENAI_BASE_URL`. A session turn is a `POST /v1/chat/completions` on it. The worker container itself has no GPU device, so everything FLOP does on the GPU goes through that endpoint.
+The FLOP worker reaches its inference backend through one HTTP endpoint, the worker's `OPENAI_BASE_URL`. A session turn is a `POST /v1/chat/completions` on it. The worker container itself has no GPU device, so every turn goes through that endpoint. FLOP's GPU measurement does not: see [GPU work the proxy does not see](#gpu-work-the-proxy-does-not-see).
 
 The scheduler listens where `OPENAI_BASE_URL` points and forwards to the backend. It therefore sees every GPU request before the backend does, and can take the GPU away from Pearl before the request is forwarded. This is why it does not need to watch GPU utilization, which only shows work that has already started.
 
@@ -22,7 +22,7 @@ One process per GPU does three things:
 
 - **Admission proxy.** `GET /health` passes straight through. Every other request counts as GPU work, so a path nobody listed stops Pearl instead of slipping past it.
 - **Pearl lifecycle.** It creates, starts, freezes, kills and removes the Pearl miner container through the Docker socket: pinned image, the GPU by UUID, restart policy `no`.
-- **Safety loop.** Every 2 seconds it reads Docker and `nvidia-smi`, every 15 seconds the backend's `/health` and the worker's liveness endpoint.
+- **Safety loop.** Every second it lists the compute processes on the GPU, every 2 seconds it reads Docker and `nvidia-smi`, every 15 seconds the backend's `/health` and the worker's liveness endpoint.
 
 ## Rules the scheduler keeps
 
@@ -32,7 +32,7 @@ One process per GPU does three things:
 4. Unknown is unsafe. If the state of FLOP, of Docker or of the GPU cannot be established, Pearl is stopped and not restarted.
 5. Only the scheduler starts Pearl. The Pearl container has no Docker restart policy that could race it.
 6. Pearl starts only with VRAM headroom to spare, and a Pearl failure never touches FLOP.
-7. GPU utilization is never used to detect work.
+7. GPU utilization is never used to admit work or to decide that the GPU is free. Its one use is the opposite: a backend that works while the proxy has no request stops Pearl.
 8. A burst of requests is one preemption, and Pearl does not come back until every one of them is finished.
 
 With `preemption: throttle`, rules 2 and 3 are weaker by design: Pearl stays on the GPU during a FLOP request, frozen except for one short slice per period, and a request is forwarded once Pearl is confirmed frozen rather than gone. Everything else holds, and anything other than a FLOP request that stops Pearl (rule 4, a fault, the kill switch, shutdown) still kills it.
@@ -50,7 +50,9 @@ With `preemption: throttle`, rules 2 and 3 are weaker by design: Pearl stays on 
 | `PREEMPTING` | A stop is under way | being killed |
 | `FAULT` | A stop could not be verified, or Pearl failed to start `max_start_attempts` times in a row | stop retried, never started |
 
-Only an operator leaves `FAULT`: `POST /admin/clear-fault`.
+Only an operator leaves `FAULT`: `POST /admin/clear-fault`. A restart of the scheduler does not: the fault is kept in the `state_file`.
+
+`FLOP_BUSY` and `PEARL_THROTTLED` also cover GPU work that is not a request. `gpu_busy` in `/readyz` says which: [GPU work the proxy does not see](#gpu-work-the-proxy-does-not-see).
 
 ## What happens on a FLOP request
 
@@ -60,6 +62,36 @@ Only an operator leaves `FAULT`: `POST /admin/clear-fault`.
 4. When the last active request has finished, the cooldown starts. A request that ended abnormally (client gone, backend error) keeps FLOP busy for another `cancel_hold`, because the backend may still be generating.
 
 In throttle mode step 2 is a freeze (`docker pause`, the cgroup freezer) and the request is forwarded when Docker confirms it. While FLOP is busy Pearl is thawed for `throttle_on` once per `throttle_period`. Step 4 has no cooldown: Pearl is thawed for good `throttle_resume_after` after the last request, or after the `cancel_hold`. A freeze that fails falls back to the kill. Only a Pearl in `PEARL_MINING` is throttled; one that is still starting is killed.
+
+## GPU work the proxy does not see
+
+Since FLOP's Stage 5 calibration (worker 0.1.844, December 2026) a miner's cap comes from a measurement of the GPU itself. A `gpu-prover` container runs a fixed workload for up to a minute and the result is signed by FLOP's observer. The worker starts it when the observer asks through its mailbox. Nothing of it passes the backend endpoint. It happens once when a cap is first set (the entry measurement, with the model not loaded) and again before each lease ends (the renewal, with the model loaded), so about once in two weeks. The measured rate becomes the cap, and a Pearl that hashes next to it lowers it.
+
+The scheduler handles this in three ways.
+
+**A compute process of neither container takes the GPU from Pearl.** Every `gpu_process_interval` (1 s) the scheduler lists the compute processes on the GPU and sorts them: the backend's, Pearl's, and others. The prover has no process on the GPU between measurements, so one that appears is a measurement starting. The scheduler then does what a request does: a kill in `kill` mode, a freeze in `throttle` mode. Two things differ from a request:
+
+- **No thaws.** A frozen Pearl costs a measurement nothing but its VRAM; a thawed one takes GPU time from it. While the process is there, and for `foreign_work_hold` (30 s) after it has gone, a throttled Pearl stays frozen, also when a FLOP request is running at the same time.
+- **It is noticed after it has started**, up to `gpu_process_interval` late. Pearl mines for that first second of the measurement. Nothing announces a measurement earlier: the request reaches the worker over a connection the worker opened to FLOP's mailbox.
+
+A process keeps the owner it was first sorted under for as long as it stays on the GPU. A killed Pearl is listed by `nvidia-smi` for a moment after its container has gone and would otherwise look like somebody else's work. A stop of Pearl counts as verified when Pearl's own processes have left the GPU, so a measurement that runs meanwhile does not turn the stop into a `FAULT`.
+
+**A draining worker takes the GPU from Pearl.** When a renewal is due and sessions keep the GPU busy, the worker stops offering new sessions for up to 30 minutes and measures as soon as the GPU is quiet. It reports this as `gpuRenewal.draining` in the same diagnostics answer the liveness gate reads. While it says so, Pearl is killed or throttled as for a request, with thaws, so the measurement that ends the drain starts with Pearl already frozen or gone.
+
+**The proxy listens only while the backend does** (`flop.follow_backend_port`). For the entry measurement the model must not be loaded, and the worker tests that by opening a TCP connection to its backend address: a refused connection means not loaded, anything else loaded. With the proxy at that address the connection always succeeded and the worker skipped the measurement, so a miner behind the scheduler could not get a cap. Twice a second the scheduler now asks the backend's own port and opens or closes its listener to match, by the worker's own rule. Requests in flight are not cut. When Docker does not answer, the listener stays as it is. During the entry measurement itself Pearl is already off: the backend fails its `/health` while it waits to load the model, which is rule 4.
+
+One more check covers the case that made the others necessary to look for. **A backend that works while the proxy has no request** means the worker's `OPENAI_BASE_URL` does not name the proxy, and every turn runs next to a mining Pearl. Five samples in a row with the backend's processes at `outside_work_pct` (10%) or more of GPU time, and no request in the proxy since the sample before or `cancel_hold` after an aborted one, stop Pearl for `cancel_hold` after the last such sample, with a warning in the log. It needs `gpu_sample_interval`.
+
+What `/readyz` shows as `gpu_busy`:
+
+| `gpu_busy` | Meaning | Pearl in `kill` mode | Pearl in `throttle` mode |
+| --- | --- | --- | --- |
+| `flop_work` | A request in the proxy, or the hold after an aborted one | killed | frozen, with thaws |
+| `gpu_work_outside_proxy` | A compute process of neither container, or the hold after it | killed | frozen, no thaws |
+| `gpu_renewal_draining` | The worker drains for a measurement | killed | frozen, with thaws |
+| `backend_busy_outside_proxy` | The backend works and nothing came through the proxy | killed | frozen, with thaws |
+
+Not measured: what a Pearl that is frozen and holds its VRAM does to a measurement, and how much the first second costs. Read from the worker's code and the chain's constants, not observed: no renewal had happened on Testnet when this was written.
 
 ## Kill or throttle
 
@@ -131,15 +163,19 @@ All figures, and the conditions they were measured under, are in [benchmarks.md]
 - **The worker gate is liveness, not readiness.** `GET /internal/session-diagnostics` answers from memory in about 1 ms. Anything but a 200 with the `flop.session-diagnostics.` schema counts as unknown, so a worker version that drops this internal endpoint stops Pearl instead of passing. The worker's `is_ready` in `/session/info` follows its connection to the chain RPC, can take 30 s to answer and says nothing about GPU work. When we used it as a gate it stopped Pearl about once a minute, so now it is only a metric.
 - **Dry run** goes through the same states and logs what it would do, without touching Pearl.
 - **One scheduler per GPU**, enforced with a lock file. A second instance stops at the lock, before it can reach a shutdown path that would remove the first one's Pearl container.
+- **A fault and the operator's kill switch outlast a restart.** Both are written to the `state_file` when they change and read at start. Before, a restart of the host left `FAULT` and brought back a Pearl that an operator had switched off. A switch-off in the config file needs no file; one made at the admin endpoint is kept until it is undone there. A state file that cannot be read is a fault, because what it held is unknown.
 - **An independent watchdog removes Pearl when the scheduler dies.** The scheduler removes Pearl on a clean shutdown and at its next start, but not when it is killed outright. The systemd unit's `ExecStopPost`, or the run script, covers that.
 
 ## Known limits
 
 - **The scheduler is in FLOP's inference path.** While it is down the worker cannot reach the backend and a turn fails. After a `kill -9` under systemd the proxy was back in 1.4 s. Take it out of the path before stopping it for longer: [deployment.md](deployment.md#taking-it-out).
-- **A Pearl container started behind the scheduler's back is not noticed** until the scheduler's own next start replaces it. The same goes for any other GPU process that appears outside a preemption. Nothing but the scheduler should start GPU work on the card.
+- **A Pearl container started behind the scheduler's back is not noticed** until the scheduler's own next start replaces it. Any other GPU process keeps Pearl off the GPU for as long as it is there: nothing but the scheduler and FLOP should start GPU work on the card.
+- **A GPU measurement is seen up to a second after it began.** Pearl mines for that time. See [GPU work the proxy does not see](#gpu-work-the-proxy-does-not-see).
+- **A proxy that cannot open its port ends the scheduler.** When the backend listens and the proxy's address is taken, the scheduler exits, its supervisor removes Pearl and starts it again, as after a failed listen at start.
+- **While the backend's port is closed, so is the proxy's.** The worker gets a refused connection where it used to get a 502. A check of the backend's port that fails for another reason than a refusal counts as open.
 - **The VRAM gate looks at free memory before the start.** It cannot tell that the miner's workload will not fit once it has its CUDA context. A miner that is refused its workload retries for ever without hashing, and the scheduler still reports `PEARL_MINING`. After enabling, check the miner's own log for a hashrate.
 - **A finished request can be counted as aborted** when the client closes the connection at the moment the response ends. It costs one `cancel_hold` of Pearl time.
 - **Responses are assumed to end.** A request holds the GPU for FLOP until its response body is finished.
-- **The interface it relies on is FLOP's internal one.** We checked the proxy position against the FLOP worker and backend versions in [benchmarks.md](benchmarks.md). If a later version sends GPU work some other way, the scheduler does not see it. After a FLOP upgrade, check that every request in the backend's log is also a `flop request` line in the scheduler's log.
+- **The interface it relies on is FLOP's internal one.** We checked the proxy position against the FLOP worker and backend versions in [benchmarks.md](benchmarks.md). If a later version sends GPU work some other way, the scheduler sees it only as a process on the GPU or as a busy backend, after it has started. After a FLOP upgrade, check that every request in the backend's log is also a `flop request` line in the scheduler's log.
 - **Frequent thaws can cost Pearl a kill.** A freeze or thaw that misses its deadline falls back to the kill, and Pearl is off until FLOP has been idle for `idle_cooldown`. At a 5 s period it is rare: we saw it once in two days of normal operation. At periods of 1.5 s and shorter it happened every few minutes: [benchmarks.md](benchmarks.md#shorter-periods). The scheduler does not retry a slow freeze.
 - **Pearl economics under interruption are not established.** We have not compared shares and payout under frequent kills or freezes with an uninterrupted run.

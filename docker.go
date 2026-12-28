@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -187,12 +188,16 @@ func (p *pearlContainer) Remove(ctx context.Context) error {
 	return err
 }
 
-// nvidiaGPU implements GPUView with nvidia-smi. Utilization is deliberately not read: it says
-// nothing about work that has not started yet.
+// nvidiaGPU implements GPUView with nvidia-smi. Utilization is deliberately not read here: it
+// says nothing about work that has not started yet.
 type nvidiaGPU struct {
 	d       *dockerAPI
 	uuid    string
-	backend string // FLOP backend container: its processes are the only ones allowed on the GPU
+	backend string // FLOP backend container
+	pearl   string // Pearl container
+
+	mu    sync.Mutex
+	owner map[int]string // whose each compute process on the GPU is: procFLOP, procPearl or procOther
 }
 
 func (g *nvidiaGPU) smi(ctx context.Context, args ...string) ([]string, error) {
@@ -211,29 +216,84 @@ func (g *nvidiaGPU) smi(ctx context.Context, args ...string) ([]string, error) {
 	return lines, nil
 }
 
-func (g *nvidiaGPU) ForeignPIDs(ctx context.Context) ([]int, error) {
+// runningPIDs are the PIDs of a container, and none for one that is absent or stopped.
+func (d *dockerAPI) runningPIDs(ctx context.Context, name string) (map[int]bool, error) {
+	ci, err := d.inspect(ctx, name)
+	if err != nil || ci == nil || !ci.State.Running {
+		return map[int]bool{}, err
+	}
+	return d.pids(ctx, name)
+}
+
+// Procs sorts the compute processes on the GPU by owner. A process keeps the owner it was
+// first given for as long as it stays on the GPU: a killed Pearl is listed by nvidia-smi for
+// a moment after its container has gone, and must not be taken for somebody else's work then.
+// A process of neither container is looked up again on every call. Docker is asked only when
+// such a process is there, so the usual call costs one nvidia-smi.
+func (g *nvidiaGPU) Procs(ctx context.Context) (GPUProcs, error) {
 	lines, err := g.smi(ctx, "--query-compute-apps=pid")
 	if err != nil {
-		return nil, err
+		return GPUProcs{}, err
 	}
-	if len(lines) == 0 {
-		return nil, nil
-	}
-	own, err := g.d.pids(ctx, g.backend)
-	if err != nil {
-		return nil, err
-	}
-	var foreign []int
+	pids := make([]int, 0, len(lines))
 	for _, l := range lines {
 		pid, err := strconv.Atoi(l)
 		if err != nil {
-			return nil, fmt.Errorf("nvidia-smi pid %q", l)
+			return GPUProcs{}, fmt.Errorf("nvidia-smi pid %q", l)
 		}
-		if !own[pid] {
-			foreign = append(foreign, pid)
+		pids = append(pids, pid)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return classify(pids, &g.owner, func() (flop, pearl map[int]bool, err error) {
+		if flop, err = g.d.runningPIDs(ctx, g.backend); err != nil {
+			return nil, nil, err
+		}
+		pearl, err = g.d.runningPIDs(ctx, g.pearl)
+		return flop, pearl, err
+	})
+}
+
+// classify is the bookkeeping of Procs. owners is the memory between calls; containers asks
+// Docker for the PIDs of the two containers and is called only when a PID needs it.
+func classify(pids []int, owners *map[int]string, containers func() (flop, pearl map[int]bool, err error)) (GPUProcs, error) {
+	next := make(map[int]string, len(pids))
+	unknown := false
+	for _, pid := range pids {
+		if o := (*owners)[pid]; o == procFLOP || o == procPearl {
+			next[pid] = o
+		} else {
+			unknown = true
 		}
 	}
-	return foreign, nil
+	if unknown {
+		flop, pearl, err := containers()
+		if err != nil {
+			return GPUProcs{}, err
+		}
+		for _, pid := range pids {
+			switch {
+			case next[pid] != "":
+			case flop[pid]:
+				next[pid] = procFLOP
+			case pearl[pid]:
+				next[pid] = procPearl
+			default:
+				next[pid] = procOther
+			}
+		}
+	}
+	*owners = next
+	var out GPUProcs
+	for _, pid := range pids {
+		switch next[pid] {
+		case procPearl:
+			out.Pearl = append(out.Pearl, pid)
+		case procOther:
+			out.Other = append(out.Other, pid)
+		}
+	}
+	return out, nil
 }
 
 func (g *nvidiaGPU) Memory(ctx context.Context) (usedMiB, totalMiB int, err error) {

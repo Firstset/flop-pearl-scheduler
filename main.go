@@ -37,9 +37,11 @@ type Config struct {
 	// a scraper on another host: whoever reaches admin_listen can switch Pearl off.
 	MetricsListen string `yaml:"metrics_listen"`
 	LockFile      string `yaml:"lock_file"`
-	DockerSocket  string `yaml:"docker_socket"`
-	GPUUUID       string `yaml:"gpu_uuid"`
-	FLOP          struct {
+	// StateFile keeps a fault and the operator's kill switch across restarts. "": nothing is kept.
+	StateFile    string `yaml:"state_file"`
+	DockerSocket string `yaml:"docker_socket"`
+	GPUUUID      string `yaml:"gpu_uuid"`
+	FLOP         struct {
 		BackendContainer     string   `yaml:"backend_container"`
 		BackendPort          int      `yaml:"backend_port"`
 		InferenceKeyFile     string   `yaml:"inference_key_file"`
@@ -49,6 +51,9 @@ type Config struct {
 		RequireWorkerAlive   bool     `yaml:"require_worker_alive"`
 		PassthroughGET       []string `yaml:"passthrough_get"` // GET paths that are not GPU work
 		MinFreeVRAMMiB       int      `yaml:"min_free_vram_mib"`
+		// FollowBackendPort closes the proxy's listener while the backend's port refuses
+		// connections. The worker's GPU measurement depends on it.
+		FollowBackendPort bool `yaml:"follow_backend_port"`
 	} `yaml:"flop"`
 	Pearl struct {
 		Image         string `yaml:"image"`
@@ -75,6 +80,14 @@ type Config struct {
 		// GPUCardInterval is the pause between two readings of the whole card (power, activity),
 		// each of which takes 2 s; 0: never.
 		GPUCardInterval time.Duration `yaml:"gpu_card_interval"`
+		// GPUProcessInterval is how often the processes on the GPU are listed, to see GPU
+		// work that does not pass the proxy.
+		GPUProcessInterval time.Duration `yaml:"gpu_process_interval"`
+		// ForeignWorkHold is how long such work is taken to last after its process has gone.
+		ForeignWorkHold time.Duration `yaml:"foreign_work_hold"`
+		// OutsideWorkPct: backend GPU activity, in percent, that counts as work when no request
+		// is in the proxy. 0 switches the check off.
+		OutsideWorkPct float64 `yaml:"outside_work_pct"`
 		// Preemption is what a FLOP request does to a mining Pearl: kill | throttle.
 		Preemption          string        `yaml:"preemption"`
 		ThrottlePeriod      time.Duration `yaml:"throttle_period"`
@@ -97,11 +110,13 @@ func loadConfig(path string) (*Config, error) {
 	c := &Config{}
 	c.Mode, c.AdminListen, c.DockerSocket, c.LockFile = "dry_run", "127.0.0.1:9469", "/var/run/docker.sock", "/run/flop-pearl-scheduler.lock"
 	c.FLOP.BackendPort, c.FLOP.RequireWorkerAlive, c.FLOP.PassthroughGET, c.FLOP.MinFreeVRAMMiB = 8000, true, []string{"/health"}, 600
+	c.StateFile, c.FLOP.FollowBackendPort = "/var/lib/flop-pearl-scheduler/state.json", true
 	s := &c.Scheduling
 	s.IdleCooldown, s.PreemptionTimeout, s.ReleaseDeadline, s.CancelHold = 120*time.Second, 2*time.Second, 15*time.Second, 120*time.Second
 	s.StartTimeout, s.StartBackoff, s.MaxStartAttempts, s.FastInterval, s.SlowInterval = 30*time.Second, 30*time.Second, 3, 2*time.Second, 15*time.Second
 	s.Preemption, s.ThrottlePeriod, s.ThrottleOn, s.ThrottleResumeAfter = "kill", 5*time.Second, 100*time.Millisecond, 5*time.Second
 	s.GPUSampleInterval, s.GPUCardInterval = time.Second, 5*time.Second
+	s.ForeignWorkHold, s.OutsideWorkPct = 30*time.Second, 10
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil {
@@ -122,6 +137,17 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if s.GPUSampleInterval < 0 || s.GPUCardInterval < 0 {
 		return nil, fmt.Errorf("config: scheduling.gpu_sample_interval and gpu_card_interval may not be negative")
+	}
+	if s.GPUProcessInterval == 0 {
+		// Not set: a file written before this key existed must still load, whatever its
+		// fast_health_interval is.
+		s.GPUProcessInterval = min(time.Second, s.FastInterval)
+	}
+	if s.GPUProcessInterval <= 0 || s.GPUProcessInterval > s.FastInterval {
+		return nil, fmt.Errorf("config: scheduling.gpu_process_interval must be positive and no longer than fast_health_interval")
+	}
+	if s.ForeignWorkHold < 0 || s.OutsideWorkPct < 0 || s.OutsideWorkPct > 100 {
+		return nil, fmt.Errorf("config: scheduling.foreign_work_hold may not be negative, and outside_work_pct is a percentage")
 	}
 	if err := (Throttling{Period: s.ThrottlePeriod, On: s.ThrottleOn, ResumeAfter: s.ThrottleResumeAfter}).validate(); err != nil {
 		return nil, fmt.Errorf("config: scheduling.%w", err)
@@ -150,20 +176,29 @@ func getJSON(ctx context.Context, url, bearer string, timeout time.Duration, out
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// workerAlive asks the worker's diagnostics endpoint, which answers from memory. Anything but
+// gpuRenewal is the worker's own account of its GPU measurements, in its diagnostics answer
+// since worker 0.1.8xx. A worker that does not report it reads as all false.
+type gpuRenewal struct {
+	Due           bool `json:"due"`
+	Draining      bool `json:"draining"`
+	Postponements int  `json:"postponements"`
+}
+
+// workerStatus asks the worker's diagnostics endpoint, which answers from memory. Anything but
 // a 200 with the expected schema is "unknown": a worker version that drops the endpoint must
 // fail closed rather than pass.
-func workerAlive(ctx context.Context, url, token string, timeout time.Duration) error {
+func workerStatus(ctx context.Context, url, token string, timeout time.Duration) (gpuRenewal, error) {
 	var body struct {
-		Schema string `json:"schema"`
+		Schema     string     `json:"schema"`
+		GPURenewal gpuRenewal `json:"gpuRenewal"`
 	}
 	if err := getJSON(ctx, url, token, timeout, &body); err != nil {
-		return err
+		return gpuRenewal{}, err
 	}
 	if !strings.HasPrefix(body.Schema, "flop.session-diagnostics.") {
-		return fmt.Errorf("%s: unexpected schema %q", url, body.Schema)
+		return gpuRenewal{}, fmt.Errorf("%s: unexpected schema %q", url, body.Schema)
 	}
-	return nil
+	return body.GPURenewal, nil
 }
 
 func main() {
@@ -213,7 +248,7 @@ func main() {
 	}
 
 	docker := newDockerAPI(cfg.DockerSocket)
-	gpu := &nvidiaGPU{d: docker, uuid: cfg.GPUUUID, backend: cfg.FLOP.BackendContainer}
+	gpu := &nvidiaGPU{d: docker, uuid: cfg.GPUUUID, backend: cfg.FLOP.BackendContainer, pearl: cfg.Pearl.ContainerName}
 	pearl := &pearlContainer{d: docker, name: cfg.Pearl.ContainerName, image: cfg.Pearl.Image, gpuUUID: cfg.GPUUUID,
 		cmd: append([]string{"--proxy", cfg.Pearl.Pool, "--address", cfg.Pearl.Address, "--worker", cfg.Pearl.Worker}, cfg.Pearl.ExtraArgs...)}
 	m := NewMetrics()
@@ -224,9 +259,13 @@ func main() {
 		FastStaleAfter: 5 * s.FastInterval, SlowStaleAfter: 4 * s.SlowInterval,
 		RequireWorkerAlive: cfg.FLOP.RequireWorkerAlive, MinFreeMiB: cfg.FLOP.MinFreeVRAMMiB,
 		Throttle: s.Preemption == "throttle", ThrottlePeriod: s.ThrottlePeriod, ThrottleOn: s.ThrottleOn, ThrottleResumeAfter: s.ThrottleResumeAfter,
+		ForeignHold: s.ForeignWorkHold, OutsideWorkPct: s.OutsideWorkPct, OutsideWorkSamples: 5,
 	}, pearl, gpu, log, m)
 	if cfg.PearlEnabled != nil {
 		o.SetEnabled(*cfg.PearlEnabled)
+	}
+	if cfg.StateFile != "" {
+		o.Persist(loadState(cfg.StateFile), func(st SavedState) error { return saveState(cfg.StateFile, st) })
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -234,13 +273,14 @@ func main() {
 
 	// The backend's address: its container IP, re-read on every fast health pass.
 	var backendURL atomic.Pointer[url.URL]
+	errNoBackend := errors.New("backend container is not running")
 	resolveBackend := func(ctx context.Context) error {
 		ci, err := docker.inspect(ctx, cfg.FLOP.BackendContainer)
 		if err != nil {
 			return err
 		}
 		if ci == nil || !ci.State.Running {
-			return errors.New("backend container is not running")
+			return errNoBackend
 		}
 		for _, n := range ci.NetworkSettings.Networks {
 			if n.IPAddress != "" {
@@ -249,6 +289,30 @@ func main() {
 			}
 		}
 		return errors.New("backend container has no address")
+	}
+	// What the worker would find at the backend's own address: see gate.go.
+	backendAccepting := func(ctx context.Context) (accepting, known bool) {
+		if !cfg.FLOP.FollowBackendPort {
+			return true, true
+		}
+		c, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		switch err := resolveBackend(c); {
+		case errors.Is(err, errNoBackend):
+			return false, true
+		case err != nil:
+			return false, false
+		}
+		return portAccepting(c, backendURL.Load()), true
+	}
+	procs := func() {
+		c, cancel := context.WithTimeout(ctx, 2*s.FastInterval)
+		defer cancel()
+		p, err := gpu.Procs(c)
+		if err != nil {
+			m.Inc("gpu_process_list_errors_total")
+		}
+		o.SetProcs(ProcsHealth{At: time.Now(), OK: err == nil, Other: p.Other})
 	}
 
 	fast := func() {
@@ -287,11 +351,15 @@ func main() {
 		}
 		if tok, err := readSecret(cfg.FLOP.WorkerTokenFile); err != nil {
 			detail = append(detail, err.Error())
-		} else if err := workerAlive(ctx, cfg.FLOP.WorkerDiagnosticsURL, tok, 5*time.Second); err != nil {
+		} else if r, err := workerStatus(ctx, cfg.FLOP.WorkerDiagnosticsURL, tok, 5*time.Second); err != nil {
 			detail = append(detail, err.Error())
 		} else {
 			h.WorkerAlive = true
+			h.RenewalDue, h.RenewalDraining, h.RenewalPostponements = r.Due, r.Draining, r.Postponements
 		}
+		m.Set("flop_gpu_renewal_due", b2f(h.RenewalDue))
+		m.Set("flop_gpu_renewal_draining", b2f(h.RenewalDraining))
+		m.Set("flop_gpu_renewal_postponements", float64(h.RenewalPostponements))
 		h.Detail = strings.Join(detail, "; ")
 		if h.Detail != "" || !h.BackendOK || !h.WorkerAlive {
 			log.Warn("flop health", "backend_ok", h.BackendOK, "worker_alive", h.WorkerAlive, "detail", h.Detail)
@@ -336,6 +404,7 @@ func main() {
 		os.Exit(1)
 	}
 	every(s.FastInterval, fast)
+	every(s.GPUProcessInterval, procs)
 	every(s.SlowInterval, slow)
 	if cfg.FLOP.WorkerInfoURL != "" {
 		every(s.SlowInterval, workerReady)
@@ -343,6 +412,7 @@ func main() {
 	every(500*time.Millisecond, o.Tick)
 	if s.GPUSampleInterval > 0 || s.GPUCardInterval > 0 {
 		stats := newGPUStats(m, s.GPUSampleInterval, s.GPUCardInterval)
+		stats.onFLOP = o.NoteBackendActivity
 		// One line when a sampler starts failing and one when it works again, not one per sample.
 		reporter := func(what string, sample func(context.Context) error) func() {
 			failing := false
@@ -400,7 +470,7 @@ func main() {
 			http.Error(w, "POST ?enabled=true|false", http.StatusMethodNotAllowed)
 			return
 		}
-		o.SetEnabled(r.URL.Query().Get("enabled") == "true")
+		o.Switch(r.URL.Query().Get("enabled") == "true")
 		_ = json.NewEncoder(w).Encode(o.Snapshot())
 	})
 	admin.HandleFunc("/admin/clear-fault", func(w http.ResponseWriter, r *http.Request) {
@@ -415,7 +485,9 @@ func main() {
 	adminSrv := &http.Server{Addr: cfg.AdminListen, Handler: admin}
 
 	errc := make(chan error, 3)
-	go func() { errc <- proxySrv.ListenAndServe() }()
+	gate := &listenGate{addr: cfg.Listen, srv: proxySrv, accepting: backendAccepting, log: log, m: m, errc: errc}
+	listening := gate.sync(ctx)
+	every(500*time.Millisecond, func() { gate.sync(ctx) })
 	go func() { errc <- adminSrv.ListenAndServe() }()
 	var metricsSrv *http.Server
 	if cfg.MetricsListen != "" {
@@ -424,7 +496,8 @@ func main() {
 		metricsSrv = &http.Server{Addr: cfg.MetricsListen, Handler: mux}
 		go func() { errc <- metricsSrv.ListenAndServe() }()
 	}
-	log.Info("started", "version", version, "mode", cfg.Mode, "preemption", s.Preemption, "proxy", cfg.Listen, "admin", cfg.AdminListen, "metrics", cfg.MetricsListen, "backend", backendURL.Load().String())
+	log.Info("started", "version", version, "mode", cfg.Mode, "preemption", s.Preemption, "proxy", cfg.Listen, "admin", cfg.AdminListen, "metrics", cfg.MetricsListen, "backend", backendURL.Load().String(),
+		"proxy_listening", listening, "state_file", cfg.StateFile)
 
 	select {
 	case <-ctx.Done():
@@ -435,6 +508,7 @@ func main() {
 	o.Shutdown()
 	sctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	gate.close()
 	_ = proxySrv.Shutdown(sctx)
 	_ = adminSrv.Shutdown(sctx)
 	if metricsSrv != nil {

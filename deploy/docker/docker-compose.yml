@@ -34,6 +34,9 @@ services:
       # The lock that keeps a second scheduler off the same GPU. Set
       # `lock_file: /run/flop-pearl-scheduler/lock` in the config file.
       - /run/flop-pearl-scheduler:/run/flop-pearl-scheduler
+      # The state file: a fault and a kill switch set at the admin endpoint outlast a restart
+      # of the container (`state_file`, /var/lib/flop-pearl-scheduler/state.json by default).
+      - /var/lib/flop-pearl-scheduler:/var/lib/flop-pearl-scheduler
       # The files named by flop.inference_key_file and flop.worker_token_file, at the same
       # paths as in the config file. Change this to where your miner keeps them.
       - /opt/flop-miner/secrets:/opt/flop-miner/secrets:ro
