@@ -189,7 +189,7 @@ The scheduler is in FLOP's inference path once the worker points at it. To remov
 1. Set the worker's `OPENAI_BASE_URL` back to what it was (`http://backend:8000/v1` in a stock FLOP Compose file) and recreate the worker.
 2. Only then stop and disable the scheduler: `systemctl disable --now flop-pearl-scheduler`, `SIGTERM` to the run script, or `docker compose down`.
 
-To switch only Pearl off and keep the proxy: `pearl_enabled: false` and a restart, or `POST /admin/pearl?enabled=false` until the next restart.
+To switch only Pearl off and keep the proxy: `pearl_enabled: false` and a restart, or `POST /admin/pearl?enabled=false`, which is kept across restarts until `POST /admin/pearl?enabled=true`.
 
 ## Upgrading
 

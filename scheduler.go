@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -43,10 +44,22 @@ type PearlRuntime interface {
 	Remove(ctx context.Context) error
 }
 
+// GPUProcs are the compute processes on the GPU that are not the FLOP backend's.
+type GPUProcs struct {
+	Pearl []int // the Pearl container's
+	Other []int // neither container's: FLOP's GPU measurement, or something nobody expected
+}
+
 // GPUView is what the scheduler can see of the GPU.
 type GPUView interface {
-	// ForeignPIDs are compute processes on the GPU that do not belong to FLOP's backend.
-	ForeignPIDs(ctx context.Context) ([]int, error)
+	Procs(ctx context.Context) (GPUProcs, error)
+}
+
+// ProcsHealth is the last look at the processes on the GPU, refreshed every second or so.
+type ProcsHealth struct {
+	At    time.Time
+	OK    bool
+	Other []int `json:",omitempty"`
 }
 
 // FastHealth is refreshed every couple of seconds from local sources.
@@ -66,6 +79,18 @@ type SlowHealth struct {
 	BackendOK   bool
 	WorkerAlive bool
 	Detail      string
+	// The worker's gpuRenewal, from the same answer as its liveness. Draining: it has stopped
+	// offering sessions and measures the GPU as soon as it is quiet.
+	RenewalDue           bool
+	RenewalDraining      bool
+	RenewalPostponements int
+}
+
+// SavedState is what survives a restart of the scheduler: the two things only an operator
+// may undo.
+type SavedState struct {
+	Fault    string `json:"fault,omitempty"`
+	PearlOff bool   `json:"pearl_off_by_operator,omitempty"` // switched off at the admin endpoint
 }
 
 type Settings struct {
@@ -88,7 +113,27 @@ type Settings struct {
 	ThrottlePeriod      time.Duration // one thaw per period while FLOP is busy
 	ThrottleOn          time.Duration // length of the thaw; 0 keeps Pearl frozen throughout
 	ThrottleResumeAfter time.Duration // FLOP idle time before Pearl is thawed for good
+
+	// ForeignHold is how long GPU work that did not come through the proxy is taken to last
+	// after its process has left the GPU.
+	ForeignHold time.Duration
+	// OutsideWorkPct: the backend's own GPU activity, in percent, from which it counts as
+	// working. Seen for OutsideWorkSamples samples in a row while no request is in the proxy,
+	// it means FLOP's requests do not come through here. 0 switches the check off.
+	OutsideWorkPct     float64
+	OutsideWorkSamples int
 }
+
+// Why FLOP has the GPU.
+const (
+	reasonFlopWork = "flop_work" // a request in the proxy
+	// A compute process of neither container, which is what FLOP's GPU measurement looks like.
+	reasonForeign = "gpu_work_outside_proxy"
+	// The worker says it is draining for a GPU measurement.
+	reasonDraining = "gpu_renewal_draining"
+	// The backend works and the proxy has no request: the worker does not call the proxy.
+	reasonBypassed = "backend_busy_outside_proxy"
+)
 
 // Throttling is the part of the settings an operator can change while the scheduler runs.
 type Throttling struct {
@@ -111,6 +156,7 @@ type preemptOp struct{ done chan struct{} }
 type throttleOp struct {
 	frozen chan struct{} // closed once the first freeze is confirmed, or a fallback kill is done
 	stop   chan struct{} // closed when the stretch ends
+	reason string        // what took the GPU first
 }
 
 type Scheduler struct {
@@ -145,6 +191,17 @@ type Scheduler struct {
 	slow          SlowHealth
 	startedAt     time.Time
 	accountedAt   time.Time // up to when state and busy time have been added to the counters
+
+	procs        ProcsHealth
+	foreignOn    bool      // the last look found a process of neither container on the GPU
+	foreignUntil time.Time // such work is taken to last until then
+	outsideCount int       // samples in a row with a working backend and no request in the proxy
+	outsideUntil time.Time // FLOP is taken to be working past the proxy until then
+
+	offByOperator bool // Pearl was switched off at the admin endpoint
+	persist       func(SavedState) error
+	saved         SavedState
+	persistErr    string
 }
 
 func NewScheduler(cfg Settings, pearl PearlRuntime, gpu GPUView, log *slog.Logger, m *Metrics) *Scheduler {
@@ -188,11 +245,138 @@ func (o *Scheduler) setState(s State, reason string) {
 func (o *Scheduler) SetFast(h FastHealth) { o.mu.Lock(); o.fast = h; o.mu.Unlock() }
 func (o *Scheduler) SetSlow(h SlowHealth) { o.mu.Lock(); o.slow = h; o.mu.Unlock() }
 
+// SetEnabled is the config file's pearl_enabled, applied at start.
 func (o *Scheduler) SetEnabled(v bool) {
 	o.mu.Lock()
 	o.enabled = v
 	o.mu.Unlock()
 	o.log.Info("kill switch", "pearl_enabled", v)
+}
+
+// Switch is the kill switch at the admin endpoint. Off is remembered across restarts, until an
+// operator switches Pearl on again.
+func (o *Scheduler) Switch(v bool) {
+	o.mu.Lock()
+	o.enabled, o.offByOperator = v, !v
+	o.saveState()
+	o.mu.Unlock()
+	o.log.Info("kill switch", "pearl_enabled", v, "by", "operator")
+}
+
+// Persist sets where a fault and the operator's kill switch are kept, and applies what was
+// kept by the run before. Call it before the first Tick.
+func (o *Scheduler) Persist(restored SavedState, save func(SavedState) error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.persist, o.saved = save, restored
+	o.offByOperator = restored.PearlOff
+	if restored.PearlOff {
+		o.enabled = false
+	}
+	if restored.Fault != "" {
+		o.fault = restored.Fault
+		o.setState(StateFault, o.fault)
+	}
+	if restored != (SavedState{}) {
+		o.log.Warn("restored from the state file", "fault", restored.Fault, "pearl_off_by_operator", restored.PearlOff)
+	}
+}
+
+// saveState writes the fault and the operator's switch when they have changed. A failure is
+// logged once and tried again at the next tick; it never stops anything. Caller holds mu.
+func (o *Scheduler) saveState() {
+	cur := SavedState{Fault: o.fault, PearlOff: o.offByOperator}
+	if o.persist == nil || cur == o.saved {
+		return
+	}
+	if err := o.persist(cur); err != nil {
+		if err.Error() != o.persistErr {
+			o.persistErr = err.Error()
+			o.log.Error("state file not written: a restart will forget the fault and the kill switch", "err", o.persistErr)
+		}
+		return
+	}
+	o.saved, o.persistErr = cur, ""
+}
+
+// SetProcs takes a look at the processes on the GPU. A process of neither container takes the
+// GPU from Pearl at once, like a request in the proxy: this is the only sign of FLOP's GPU
+// measurement, which the worker starts on its own and which never passes the proxy.
+func (o *Scheduler) SetProcs(h ProcsHealth) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.procs = h
+	if !h.OK {
+		return // unknown: unsafeReason stops Pearl once the last good look is stale
+	}
+	now := o.now()
+	was := o.foreignOn || now.Before(o.foreignUntil)
+	o.foreignOn = len(h.Other) > 0
+	o.m.Set("gpu_foreign_processes", float64(len(h.Other)))
+	if !o.foreignOn {
+		return
+	}
+	o.foreignUntil = now.Add(o.cfg.ForeignHold)
+	if !was {
+		o.account()
+		o.m.Inc("gpu_work_outside_proxy_total", "reason", reasonForeign)
+		o.log.Warn("GPU work outside the proxy: a compute process of neither container", "pids", fmt.Sprint(h.Other))
+		o.claim(reasonForeign)
+	}
+}
+
+// NoteBackendActivity takes the backend's own share of GPU time over the last sample, in
+// percent. A backend that works while the proxy has no request means the worker reaches it
+// some other way, and then nothing here protects FLOP's turns from Pearl.
+func (o *Scheduler) NoteBackendActivity(pct float64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.cfg.OutsideWorkPct <= 0 {
+		return
+	}
+	now := o.now()
+	if pct < o.cfg.OutsideWorkPct || o.active > 0 || now.Before(o.holdUntil) {
+		o.outsideCount = 0
+		return
+	}
+	if o.outsideCount++; o.outsideCount < o.cfg.OutsideWorkSamples {
+		return
+	}
+	first := !now.Before(o.outsideUntil)
+	o.outsideUntil = now.Add(o.cfg.CancelHold)
+	if first {
+		o.account()
+		o.m.Inc("gpu_work_outside_proxy_total", "reason", reasonBypassed)
+		o.log.Warn("the backend is working and no request came through the proxy: does the worker's OPENAI_BASE_URL name the proxy?", "backend_gpu_pct", pct)
+		o.claim(reasonBypassed)
+	}
+}
+
+// otherWork says why FLOP has the GPU although no request is in the proxy, or "". Caller holds mu.
+func (o *Scheduler) otherWork(now time.Time) string {
+	switch {
+	case o.foreignOn || now.Before(o.foreignUntil):
+		return reasonForeign
+	case o.slow.RenewalDraining:
+		return reasonDraining
+	case now.Before(o.outsideUntil):
+		return reasonBypassed
+	}
+	return ""
+}
+
+// busyReason says why FLOP has the GPU, or "". Caller holds mu.
+func (o *Scheduler) busyReason(now time.Time) string {
+	if o.active > 0 || now.Before(o.holdUntil) {
+		return reasonFlopWork
+	}
+	return o.otherWork(now)
+}
+
+// noThaw: a measurement of the GPU may be running, and a thawed Pearl would lower its result.
+// Caller holds mu.
+func (o *Scheduler) noThaw(now time.Time) bool {
+	return o.foreignOn || now.Before(o.foreignUntil)
 }
 
 // throttling is the throttle settings in force. Caller holds mu.
@@ -236,6 +420,7 @@ func (o *Scheduler) UpdateThrottling(change func(*Throttling) error) (Throttling
 func (o *Scheduler) ClearFault() {
 	o.mu.Lock()
 	o.fault, o.startFailures = "", 0
+	o.saveState()
 	o.mu.Unlock()
 	o.log.Info("fault cleared by operator")
 }
@@ -250,12 +435,19 @@ type Snapshot struct {
 	Fault     string     `json:"fault,omitempty"`
 	Fast      FastHealth `json:"fast_health"`
 	Slow      SlowHealth `json:"slow_health"`
+	// OffByOperator: the kill switch was used at the admin endpoint, and a restart keeps it.
+	OffByOperator bool `json:"pearl_off_by_operator"`
+	// GPUBusy says why FLOP has the GPU now: a request, or one of the reasons a request does
+	// not show (a GPU measurement, a draining worker, a worker that does not call the proxy).
+	GPUBusy string      `json:"gpu_busy,omitempty"`
+	Procs   ProcsHealth `json:"gpu_processes"`
 }
 
 func (o *Scheduler) Snapshot() Snapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return Snapshot{o.state, o.active, o.pearlUp || o.dryMining, o.throttle != nil, o.enabled, o.cfg.DryRun, o.fault, o.fast, o.slow}
+	return Snapshot{o.state, o.active, o.pearlUp || o.dryMining, o.throttle != nil, o.enabled, o.cfg.DryRun, o.fault, o.fast, o.slow,
+		o.offByOperator, o.busyReason(o.now()), o.procs}
 }
 
 // unsafeReason reports why FLOP safety cannot be established. Caller holds mu.
@@ -267,6 +459,9 @@ func (o *Scheduler) unsafeReason(now time.Time) string {
 		return "docker_api"
 	case !o.fast.GPUOK:
 		return "gpu_telemetry"
+	case o.procs.At.IsZero() || !o.procs.OK || now.Sub(o.procs.At) > o.cfg.FastStaleAfter:
+		// Without the list of processes a GPU measurement would go unseen.
+		return "gpu_processes_unknown"
 	case o.slow.At.IsZero() || now.Sub(o.slow.At) > o.cfg.SlowStaleAfter:
 		return "flop_health_stale"
 	case !o.slow.BackendOK:
@@ -296,36 +491,8 @@ func (o *Scheduler) Admit(ctx context.Context) (release func(aborted bool), wait
 	o.account()
 	o.active++
 	o.m.SetActive(o.active)
-	pearl = PearlAbsent
 	var wait <-chan struct{}
-	switch {
-	case o.cfg.Throttle && o.throttle != nil && o.preempt == nil:
-		// Already throttled: a later request of the same burst waits for the same freeze.
-		// If the final thaw is under way, it is too late for that: freeze again.
-		if o.resuming {
-			o.endThrottle()
-			o.beginThrottle()
-		}
-		wait = o.throttle.frozen
-		pearl = PearlThrottled
-	case o.cfg.Throttle && o.pearlUp && o.state == StateMining && o.fault == "" && o.preempt == nil && !o.resuming:
-		wait = o.beginThrottle().frozen
-		pearl = PearlThrottled
-		o.setState(StateThrottled, "flop_work")
-	case o.pearlUp:
-		wait = o.beginPreempt("flop_work").done
-		pearl = PearlPreempted
-		if o.fault == "" {
-			o.setState(StatePreempt, "flop_work")
-		}
-	case o.dryMining:
-		o.dryMining = false
-		o.m.Inc("pearl_stop_total", "reason", "flop_work_dry_run")
-		o.log.Info("dry run: would preempt Pearl", "reason", "flop_work")
-		o.setState(StateBusy, "flop_work")
-	case o.state == StateCooldown || o.state == StateStarting || o.state == StateMining:
-		o.setState(StateBusy, "flop_work")
-	}
+	wait, pearl = o.claim(reasonFlopWork)
 	o.mu.Unlock()
 
 	if wait != nil {
@@ -361,6 +528,42 @@ func (o *Scheduler) Admit(ctx context.Context) (release func(aborted bool), wait
 	}, waited, pearl
 }
 
+// claim takes the GPU from Pearl for FLOP: a freeze in throttle mode, a kill otherwise. wait is
+// closed once Pearl is confirmed frozen or gone, and nil when there was nothing to stop. met
+// says what was found. Caller holds mu.
+func (o *Scheduler) claim(reason string) (wait <-chan struct{}, met string) {
+	met = PearlAbsent
+	switch {
+	case o.cfg.Throttle && o.throttle != nil && o.preempt == nil:
+		// Already throttled: a later request of the same burst waits for the same freeze.
+		// If the final thaw is under way, it is too late for that: freeze again.
+		if o.resuming {
+			o.endThrottle()
+			o.beginThrottle(reason)
+		}
+		wait = o.throttle.frozen
+		met = PearlThrottled
+	case o.cfg.Throttle && o.pearlUp && o.state == StateMining && o.fault == "" && o.preempt == nil && !o.resuming:
+		wait = o.beginThrottle(reason).frozen
+		met = PearlThrottled
+		o.setState(StateThrottled, reason)
+	case o.pearlUp:
+		wait = o.beginPreempt(reason).done
+		met = PearlPreempted
+		if o.fault == "" {
+			o.setState(StatePreempt, reason)
+		}
+	case o.dryMining:
+		o.dryMining = false
+		o.m.Inc("pearl_stop_total", "reason", reason+"_dry_run")
+		o.log.Info("dry run: would preempt Pearl", "reason", reason)
+		o.setState(StateBusy, reason)
+	case o.state == StateCooldown || o.state == StateStarting || o.state == StateMining:
+		o.setState(StateBusy, reason)
+	}
+	return wait, met
+}
+
 func (o *Scheduler) runPreempt(op *preemptOp, reason string) {
 	t0 := o.now()
 	o.lifecycle.Lock() // an in-flight start finishes first, so the kill finds the container
@@ -371,8 +574,9 @@ func (o *Scheduler) runPreempt(op *preemptOp, reason string) {
 		for ctx.Err() == nil {
 			running, rerr := o.pearl.Running(ctx)
 			if rerr == nil && !running {
-				pids, gerr := o.gpu.ForeignPIDs(ctx)
-				if gerr == nil && len(pids) == 0 {
+				// Pearl's own processes: a GPU measurement that runs meanwhile is not Pearl's.
+				procs, gerr := o.gpu.Procs(ctx)
+				if gerr == nil && len(procs.Pearl) == 0 {
 					released = true
 					break
 				}
@@ -400,6 +604,7 @@ func (o *Scheduler) runPreempt(op *preemptOp, reason string) {
 		}
 	} else {
 		o.fault = "pearl_release_not_verified"
+		o.saveState()
 		o.m.Inc("scheduler_fail_closed_total", "reason", o.fault)
 		o.log.Error("Pearl release not verified", "reason", reason, "ms", took.Milliseconds(), "err", errString(err))
 		o.setState(StateFault, o.fault)
@@ -414,8 +619,8 @@ func (o *Scheduler) runPreempt(op *preemptOp, reason string) {
 }
 
 // beginThrottle starts one stretch of throttling. Caller holds mu.
-func (o *Scheduler) beginThrottle() *throttleOp {
-	op := &throttleOp{frozen: make(chan struct{}), stop: make(chan struct{})}
+func (o *Scheduler) beginThrottle(reason string) *throttleOp {
+	op := &throttleOp{frozen: make(chan struct{}), stop: make(chan struct{}), reason: reason}
 	o.throttle = op
 	o.throttleIdle = time.Time{}
 	go o.runThrottle(op)
@@ -458,6 +663,9 @@ func (o *Scheduler) throttleFailed(op *throttleOp, step string, err error) {
 	<-kill.done
 }
 
+// noThawPoll is how often a throttle that may not thaw looks whether it may again.
+const noThawPoll = 200 * time.Millisecond
+
 // runThrottle freezes Pearl, then thaws it for ThrottleOn once per ThrottlePeriod until the
 // stretch ends. The Docker calls are made under the lifecycle lock, like a start or a kill.
 func (o *Scheduler) runThrottle(op *throttleOp) {
@@ -480,7 +688,7 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 		took := o.now().Sub(t0)
 		o.m.Inc("pearl_throttle_total")
 		o.m.Observe("pearl_freeze_duration_seconds", took.Seconds())
-		o.log.Info("Pearl frozen", "reason", "flop_work", "ms", took.Milliseconds())
+		o.log.Info("Pearl frozen", "reason", op.reason, "ms", took.Milliseconds())
 	}
 	if !ok {
 		// A kill overtook the freeze. The requests waiting on this freeze wait for the kill.
@@ -498,10 +706,14 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 	for {
 		o.mu.Lock()
 		period, on, retune := o.cfg.ThrottlePeriod, o.cfg.ThrottleOn, o.retune
+		measuring := o.noThaw(o.now())
 		o.mu.Unlock()
 		wait := period - on
 		if on <= 0 {
 			wait = time.Hour // frozen throughout: nothing to do until the stretch ends
+		}
+		if measuring {
+			wait = noThawPoll // no thaw while the GPU may be measured: look again shortly
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -518,6 +730,14 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 		if !o.throttleCurrent(op) {
 			o.lifecycle.Unlock()
 			return
+		}
+		o.mu.Lock()
+		measuring = o.noThaw(o.now())
+		o.mu.Unlock()
+		if measuring || on <= 0 {
+			// A measurement began during the wait, or was the reason for it.
+			o.lifecycle.Unlock()
+			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), o.cfg.PreemptionTimeout+on)
 		step, err := "thaw", o.pearl.Unpause(ctx)
@@ -539,7 +759,7 @@ func (o *Scheduler) runThrottle(op *throttleOp) {
 func (o *Scheduler) runResume(op *throttleOp) {
 	o.lifecycle.Lock()
 	o.mu.Lock()
-	if o.throttle != op || o.active > 0 || o.preempt != nil {
+	if o.throttle != op || o.busyReason(o.now()) != "" || o.preempt != nil {
 		// FLOP work, or a kill, arrived first.
 		o.resuming = false
 		o.mu.Unlock()
@@ -583,6 +803,7 @@ func (o *Scheduler) Tick() {
 	defer o.mu.Unlock()
 	now := o.now()
 	o.account()
+	defer o.saveState()
 
 	if reason := o.unsafeReason(now); reason != "" {
 		if o.state != StateUnknown && o.state != StateFault {
@@ -615,8 +836,9 @@ func (o *Scheduler) Tick() {
 			return
 		}
 	}
+	busy := o.busyReason(now)
 	if o.throttle != nil {
-		if o.active > 0 || now.Before(o.holdUntil) {
+		if busy != "" {
 			if !o.cfg.Throttle {
 				// The operator switched to kill in the middle of FLOP work.
 				o.beginPreempt("preemption_kill")
@@ -624,7 +846,7 @@ func (o *Scheduler) Tick() {
 				return
 			}
 			o.throttleIdle = time.Time{}
-			o.setState(StateThrottled, "flop_work")
+			o.setState(StateThrottled, busy)
 			return
 		}
 		if !o.fast.PearlRunning && now.Sub(o.startedAt) > o.cfg.FastStaleAfter {
@@ -644,8 +866,14 @@ func (o *Scheduler) Tick() {
 		}
 		return
 	}
-	if o.active > 0 || now.Before(o.holdUntil) {
-		o.setState(StateBusy, "flop_work")
+	if busy != "" {
+		if (o.pearlUp || o.dryMining) && (o.state == StateMining || o.state == StateStarting) {
+			// Work that is not a request, noticed between two ticks: a draining worker, or a
+			// backend that works past the proxy. A request and a foreign process claim at once.
+			o.claim(busy)
+			return
+		}
+		o.setState(StateBusy, busy)
 		return
 	}
 	switch o.state {
@@ -709,7 +937,7 @@ func (o *Scheduler) runStart() {
 	t0 := o.now()
 	o.lifecycle.Lock()
 	o.mu.Lock()
-	if o.state != StateStarting || o.active > 0 || o.preempt != nil {
+	if o.state != StateStarting || o.busyReason(o.now()) != "" || o.preempt != nil {
 		// FLOP work arrived first. If a preemption is queued it will clear pearlUp.
 		if o.preempt == nil {
 			o.pearlUp = false
@@ -733,7 +961,7 @@ func (o *Scheduler) runStart() {
 			if !still {
 				return // preempted while starting; the preemption cleans up
 			}
-			if pids, gerr := o.gpu.ForeignPIDs(ctx); gerr == nil && len(pids) > 0 {
+			if procs, gerr := o.gpu.Procs(ctx); gerr == nil && len(procs.Pearl) > 0 {
 				err = nil
 				break
 			}

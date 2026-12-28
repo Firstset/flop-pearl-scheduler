@@ -6,18 +6,19 @@ One YAML file, `/etc/flop-pearl-scheduler/config.yaml` by default (`-config <fil
 flop-pearl-scheduler -check-config -config /etc/flop-pearl-scheduler/config.yaml
 ```
 
-The file is read at start. Change it, then restart the scheduler. Two things can also be changed in the running scheduler, until the next restart: the kill switch (`pearl_enabled`) and the throttle settings (`preemption` and the three `throttle_*` keys). See [operations.md](operations.md#endpoints).
+The file is read at start. Change it, then restart the scheduler. Two things can also be changed in the running scheduler: the kill switch (`pearl_enabled`), and, until the next restart, the throttle settings (`preemption` and the three `throttle_*` keys). See [operations.md](operations.md#endpoints).
 
 ## Top level
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `dry_run` | `dry_run` goes through the states and logs what it would do; `enabled` manages Pearl |
-| `pearl_enabled` | `true` | Kill switch. `false` keeps the proxy up and Pearl off. Also `POST /admin/pearl?enabled=false` at run time, which lasts until the next restart |
+| `pearl_enabled` | `true` | Kill switch. `false` keeps the proxy up and Pearl off. Also `POST /admin/pearl?enabled=false` at run time. With a `state_file`, a switch-off made there outlasts a restart, whatever this key says, until `POST /admin/pearl?enabled=true` |
 | `listen` | required | Address of the proxy, the one the worker's `OPENAI_BASE_URL` names. Use the gateway address of the worker's Docker network: the worker reaches it, the outside does not |
 | `admin_listen` | `127.0.0.1:9469` | Metrics, health, kill switch, throttle settings. Whoever reaches it can switch Pearl off: keep it on loopback |
 | `metrics_listen` | none | A second listener that serves `/metrics` and nothing else, for a scraper on another host |
 | `lock_file` | `/run/flop-pearl-scheduler.lock` | One scheduler per GPU. Its directory is created if missing |
+| `state_file` | `/var/lib/flop-pearl-scheduler/state.json` | Keeps a `FAULT` and a kill switch set at the admin endpoint across restarts. Its directory is created if missing. A file that cannot be written is logged and changes nothing else; one that cannot be read is a `FAULT`. `""` keeps nothing |
 | `docker_socket` | `/var/run/docker.sock` | The Docker Engine socket |
 | `gpu_uuid` | required | The GPU both miners use: `nvidia-smi --query-gpu=uuid --format=csv,noheader` |
 
@@ -34,6 +35,7 @@ The file is read at start. Change it, then restart the scheduler. Two things can
 | `require_worker_alive` | `true` | `false` takes the worker out of the safety gates |
 | `passthrough_get` | `[/health]` | GET paths forwarded without counting as GPU work |
 | `min_free_vram_mib` | `600` | Free VRAM required before Pearl is started |
+| `follow_backend_port` | `true` | The proxy listens only while the backend's own port accepts connections, checked twice a second. The worker takes its GPU measurement only when its backend address refuses a connection. `false` listens always: [design.md](design.md#gpu-work-the-proxy-does-not-see) |
 
 Both secret files are read at every check, so a rotated secret is picked up without a restart.
 
@@ -62,6 +64,9 @@ Both secret files are read at every check, so a rotated secret is picked up with
 | `slow_health_interval` | `15s` | Backend `/health` and worker liveness. Stale after four intervals |
 | `gpu_sample_interval` | `1s` | GPU use per process, for the metrics only. `0` switches it off |
 | `gpu_card_interval` | `5s` | Pause between readings of the whole card (2 s each: power and activity), for the metrics only. `0` switches it off |
+| `gpu_process_interval` | `1s` | How often the compute processes on the GPU are listed. One of neither container is GPU work that did not pass the proxy, and takes the GPU from Pearl. No longer than `fast_health_interval`; a list that fails for five of those stops Pearl |
+| `foreign_work_hold` | `30s` | How long such work is taken to last after its process has left the GPU |
+| `outside_work_pct` | `10` | GPU activity of the backend's own processes, in percent, that counts as work. Five samples in a row at or above it while no request is in the proxy mean the worker reaches the backend some other way: Pearl is stopped for `cancel_hold` after the last one. Needs `gpu_sample_interval`. `0` switches the check off |
 | `throttle_period` | `5s` | Throttle: time from one thaw to the next while FLOP is busy. Leave it at 5 s: at 1.5 s and shorter the freeze fails every few minutes and Pearl is killed |
 | `throttle_on` | `100ms` | Throttle: length of each thaw. `0` means no thaws: Pearl stays frozen for as long as FLOP is busy. Longer gives Pearl more hashrate and FLOP fewer tokens per second, in steps. Must be shorter than `throttle_period` |
 | `throttle_resume_after` | `5s` | Throttle: FLOP idle time before Pearl is thawed for good and mines at its full rate again |

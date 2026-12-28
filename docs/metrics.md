@@ -17,6 +17,7 @@ A FLOP turn is often shorter than a scrape interval, so a gauge read at scrape t
 | `admission_wait_seconds` | Histogram: how long a request waited for Pearl to be frozen or gone |
 | `aborted_requests_total`, `proxy_errors_total` | Requests that ended abnormally, and requests the backend could not be reached for |
 | `preemption_timeout_total` | Requests forwarded before Pearl was confirmed frozen or gone |
+| `gpu_work_outside_proxy_total{reason}` | Times GPU work that is not a request took the GPU from Pearl: `gpu_work_outside_proxy` (a compute process of neither container, such as FLOP's GPU measurement), `backend_busy_outside_proxy` (the worker does not call the proxy) |
 | `scheduler_fail_closed_total{reason}` | Times the scheduler stopped Pearl because safety could not be established, and faults |
 
 ## Health
@@ -27,6 +28,10 @@ A FLOP turn is often shorter than a scrape interval, so a gauge read at scrape t
 | `flop_worker_ready`, `flop_worker_ready_check_errors_total` | The worker's own readiness, when `flop.worker_info_url` is set. Not a gate |
 | `pearl_running` | The Pearl container is running (a frozen one counts) |
 | `gpu_memory_used_bytes` | The whole card |
+| `gpu_foreign_processes` | Compute processes on the GPU that are neither the backend's nor Pearl's. 0 except during a GPU measurement |
+| `gpu_process_list_errors_total` | Failed lists of the GPU's compute processes. Five `fast_health_interval`s without a good one stop Pearl |
+| `proxy_listening` | The proxy's listener is open: it follows the backend's own port |
+| `flop_gpu_renewal_due`, `flop_gpu_renewal_draining`, `flop_gpu_renewal_postponements` | The worker's `gpuRenewal` from its diagnostics answer. While it drains, Pearl is off or throttled. All 0 for a worker that does not report it |
 
 ## Pearl
 
@@ -54,7 +59,7 @@ A FLOP turn is often shorter than a scrape interval, so a gauge read at scrape t
 
 The GPU figures come from two loops. `nvidia-smi pmon -c 1 -s um` gives the use per process and runs every `scheduling.gpu_sample_interval`. `nvidia-smi dmon -c 3 -s p --gpm-metrics 1` gives the power and the engine activity; a call takes about 2 s because the counter needs two readings, and `scheduling.gpu_card_interval` is the pause between two calls. Processes are matched to the two containers by PID, through `docker top`.
 
-The sampling feeds only the metrics, so a failing `nvidia-smi` drops samples and cannot stop Pearl. After a gap one per-process sample stands for 5 s at most, and one reading of the card for 21 s. What the sampling costs is in [benchmarks.md](benchmarks.md#what-the-scheduler-itself-uses).
+The sampling feeds the metrics and one check, the backend that works while the proxy has no request (`scheduling.outside_work_pct`). A failing `nvidia-smi` drops samples and cannot stop Pearl. After a gap one per-process sample stands for 5 s at most, and one reading of the card for 21 s. What the sampling costs is in [benchmarks.md](benchmarks.md#what-the-scheduler-itself-uses).
 
 ## How to read them
 
