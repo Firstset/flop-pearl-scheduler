@@ -64,9 +64,9 @@ Both secret files are read at every check, so a rotated secret is picked up with
 | `slow_health_interval` | `15s` | Backend `/health` and worker liveness. Stale after four intervals |
 | `gpu_sample_interval` | `1s` | GPU use per process, for the metrics only. `0` switches it off |
 | `gpu_card_interval` | `5s` | Pause between readings of the whole card (2 s each: power and activity), for the metrics only. `0` switches it off |
-| `gpu_process_interval` | `1s` | How often the compute processes on the GPU are listed. One of neither container is GPU work that did not pass the proxy, and takes the GPU from Pearl. No longer than `fast_health_interval`; a list that fails for five of those stops Pearl |
-| `foreign_work_hold` | `30s` | How long such work is taken to last after its process has left the GPU |
-| `outside_work_pct` | `10` | GPU activity of the backend's own processes, in percent, that counts as work. Five samples in a row at or above it while no request is in the proxy mean the worker reaches the backend some other way: Pearl is stopped for `cancel_hold` after the last one. Needs `gpu_sample_interval`. `0` switches the check off |
+| `gpu_process_interval` | `1s`, or `fast_health_interval` if that is shorter | How often the compute processes on the GPU are listed. One of neither container is GPU work that did not pass the proxy, and takes the GPU from Pearl. A value longer than `fast_health_interval` is an error; a list that fails for five of those stops Pearl |
+| `foreign_work_hold` | `30s` | How long such work is taken to last after its process was found gone |
+| `outside_work_pct` | `10` | GPU activity of the backend's own processes, in percent, that counts as work. Five samples in a row at or above it, with no request in the proxy since the sample before (2 s at least), mean the worker reaches the backend some other way: Pearl is stopped for `cancel_hold` after the last one. Needs `gpu_sample_interval`. `0` switches the check off |
 | `throttle_period` | `5s` | Throttle: time from one thaw to the next while FLOP is busy. Leave it at 5 s: at 1.5 s and shorter the freeze fails every few minutes and Pearl is killed |
 | `throttle_on` | `100ms` | Throttle: length of each thaw. `0` means no thaws: Pearl stays frozen for as long as FLOP is busy. Longer gives Pearl more hashrate and FLOP fewer tokens per second, in steps. Must be shorter than `throttle_period` |
 | `throttle_resume_after` | `5s` | Throttle: FLOP idle time before Pearl is thawed for good and mines at its full rate again |

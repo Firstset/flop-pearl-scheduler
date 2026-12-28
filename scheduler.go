@@ -196,6 +196,8 @@ type Scheduler struct {
 	foreignOn    bool      // the last look found a process of neither container on the GPU
 	foreignUntil time.Time // such work is taken to last until then
 	outsideCount int       // samples in a row with a working backend and no request in the proxy
+	requestEnd   time.Time // when the last request in the proxy ended
+	sampledAt    time.Time // when the backend's activity was last sampled
 	outsideUntil time.Time // FLOP is taken to be working past the proxy until then
 
 	offByOperator bool // Pearl was switched off at the admin endpoint
@@ -311,12 +313,17 @@ func (o *Scheduler) SetProcs(h ProcsHealth) {
 	}
 	now := o.now()
 	was := o.foreignOn || now.Before(o.foreignUntil)
+	gone := o.foreignOn && len(h.Other) == 0
 	o.foreignOn = len(h.Other) > 0
 	o.m.Set("gpu_foreign_processes", float64(len(h.Other)))
+	if gone {
+		// The hold runs from the look that found the process gone, not from the last one
+		// that saw it: the two can be far apart when a look fails or is late.
+		o.foreignUntil = now.Add(o.cfg.ForeignHold)
+	}
 	if !o.foreignOn {
 		return
 	}
-	o.foreignUntil = now.Add(o.cfg.ForeignHold)
 	if !was {
 		o.account()
 		o.m.Inc("gpu_work_outside_proxy_total", "reason", reasonForeign)
@@ -324,6 +331,10 @@ func (o *Scheduler) SetProcs(h ProcsHealth) {
 		o.claim(reasonForeign)
 	}
 }
+
+// outsideWorkWindow is the least time before a sample in which a request explains the
+// backend's activity: nvidia-smi's own sampling period and the time the reading takes.
+const outsideWorkWindow = 2 * time.Second
 
 // NoteBackendActivity takes the backend's own share of GPU time over the last sample, in
 // percent. A backend that works while the proxy has no request means the worker reaches it
@@ -335,7 +346,16 @@ func (o *Scheduler) NoteBackendActivity(pct float64) {
 		return
 	}
 	now := o.now()
-	if pct < o.cfg.OutsideWorkPct || o.active > 0 || now.Before(o.holdUntil) {
+	// A sample is the activity over the time before it, not at this moment: a short turn has
+	// often ended when its sample arrives. So a request that ran at any time since the sample
+	// before, or in the last outsideWorkWindow, explains the activity.
+	since := now.Add(-outsideWorkWindow)
+	if !o.sampledAt.IsZero() && o.sampledAt.Before(since) {
+		since = o.sampledAt
+	}
+	o.sampledAt = now
+	explained := o.active > 0 || now.Before(o.holdUntil) || (!o.requestEnd.IsZero() && !o.requestEnd.Before(since))
+	if pct < o.cfg.OutsideWorkPct || explained {
 		o.outsideCount = 0
 		return
 	}
@@ -518,6 +538,7 @@ func (o *Scheduler) Admit(ctx context.Context) (release func(aborted bool), wait
 			o.active--
 			o.m.SetActive(o.active)
 			now := o.now()
+			o.requestEnd = now
 			if aborted {
 				// The backend may still be generating for a client that went away.
 				o.holdUntil = now.Add(o.cfg.CancelHold)

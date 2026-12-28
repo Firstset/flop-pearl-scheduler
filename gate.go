@@ -31,9 +31,8 @@ type listenGate struct {
 	m         *Metrics
 	errc      chan<- error // a Serve that ended for another reason than our Close
 
-	mu        sync.Mutex
-	l         net.Listener
-	listenErr string
+	mu sync.Mutex
+	l  net.Listener
 }
 
 // sync makes one pass. It returns whether the proxy listens afterwards.
@@ -46,13 +45,17 @@ func (g *listenGate) sync(ctx context.Context) bool {
 	case want && g.l == nil:
 		l, err := net.Listen("tcp", g.addr)
 		if err != nil {
-			if err.Error() != g.listenErr { // once per cause, not twice a second
-				g.listenErr = err.Error()
-				g.log.Error("proxy listener", "addr", g.addr, "err", g.listenErr)
+			// The backend listens and the proxy cannot: the worker has no way to its backend,
+			// and nothing would stand between its turns and Pearl. End the scheduler, as a
+			// failed listen at start always did; the supervisor removes Pearl and starts it again.
+			g.log.Error("proxy listener", "addr", g.addr, "err", err.Error())
+			select {
+			case g.errc <- err:
+			default: // one is already on its way
 			}
 			break
 		}
-		g.l, g.listenErr = l, ""
+		g.l = l
 		g.log.Info("proxy listening: the backend's port accepts connections", "addr", g.addr)
 		go func() {
 			// Serve returns when the listener is closed; connections in flight go on.

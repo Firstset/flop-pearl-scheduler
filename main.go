@@ -116,7 +116,7 @@ func loadConfig(path string) (*Config, error) {
 	s.StartTimeout, s.StartBackoff, s.MaxStartAttempts, s.FastInterval, s.SlowInterval = 30*time.Second, 30*time.Second, 3, 2*time.Second, 15*time.Second
 	s.Preemption, s.ThrottlePeriod, s.ThrottleOn, s.ThrottleResumeAfter = "kill", 5*time.Second, 100*time.Millisecond, 5*time.Second
 	s.GPUSampleInterval, s.GPUCardInterval = time.Second, 5*time.Second
-	s.GPUProcessInterval, s.ForeignWorkHold, s.OutsideWorkPct = time.Second, 30*time.Second, 10
+	s.ForeignWorkHold, s.OutsideWorkPct = 30*time.Second, 10
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil {
@@ -137,6 +137,11 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if s.GPUSampleInterval < 0 || s.GPUCardInterval < 0 {
 		return nil, fmt.Errorf("config: scheduling.gpu_sample_interval and gpu_card_interval may not be negative")
+	}
+	if s.GPUProcessInterval == 0 {
+		// Not set: a file written before this key existed must still load, whatever its
+		// fast_health_interval is.
+		s.GPUProcessInterval = min(time.Second, s.FastInterval)
 	}
 	if s.GPUProcessInterval <= 0 || s.GPUProcessInterval > s.FastInterval {
 		return nil, fmt.Errorf("config: scheduling.gpu_process_interval must be positive and no longer than fast_health_interval")

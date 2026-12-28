@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,6 +223,120 @@ func TestBackendBusyOutsideTheProxy(t *testing.T) {
 	h.healthy()
 	if s := h.settle(); s != StateCooldown {
 		t.Fatalf("got %s", s)
+	}
+}
+
+// A turn shorter than the sampling interval has ended when the sample that shows its work
+// arrives. A run of such turns is not work outside the proxy.
+func TestShortRequestsExplainTheBackendsWork(t *testing.T) {
+	h := newHarness(t, nil)
+	h.mining()
+	for i := 0; i < 12; i++ {
+		release, _, _ := h.o.Admit(context.Background())
+		h.advance(600 * time.Millisecond)
+		release(false)
+		h.advance(400 * time.Millisecond)
+		h.healthy()
+		h.o.NoteBackendActivity(60) // the second that held the turn
+	}
+	if busy := h.o.Snapshot().GPUBusy; busy != "" {
+		t.Fatalf("short requests through the proxy were taken for a bypass: %q", busy)
+	}
+	// Once the turns stop, the same activity is unexplained again.
+	for i := 0; i < 8; i++ {
+		h.advance(time.Second)
+		h.healthy()
+		h.o.NoteBackendActivity(60)
+	}
+	if busy := h.o.Snapshot().GPUBusy; busy != reasonBypassed {
+		t.Fatalf("busy %q", busy)
+	}
+}
+
+// The hold runs from the look that found the process gone, however long ago the last look
+// that saw it was.
+func TestMeasurementHoldStartsWhenTheProcessIsGone(t *testing.T) {
+	h := newHarness(t, nil)
+	h.mining()
+	h.p.measure(true)
+	h.healthy()
+	h.settle()
+	h.advance(8 * time.Second) // looks failed or were late, but not long enough to be stale
+	refreshFastAndSlow(h)
+	h.p.measure(false)
+	h.healthy()
+	h.advance(29 * time.Second)
+	h.healthy()
+	if s := h.settle(); s != StateBusy || h.o.Snapshot().GPUBusy != reasonForeign {
+		t.Fatalf("the hold ended early: state %s, busy %q", s, h.o.Snapshot().GPUBusy)
+	}
+	h.advance(2 * time.Second)
+	h.healthy()
+	if s := h.settle(); s != StateCooldown {
+		t.Fatalf("got %s after the hold", s)
+	}
+}
+
+func TestProxyThatCannotListenEndsTheScheduler(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	errc := make(chan error, 1)
+	g := &listenGate{addr: taken.Addr().String(), log: slog.New(slog.NewTextHandler(io.Discard, nil)), m: NewMetrics(), errc: errc,
+		srv:       &http.Server{},
+		accepting: func(context.Context) (bool, bool) { return true, true }}
+	defer g.close()
+	for i := 0; i < 3; i++ { // more passes than errc holds: none of them may block
+		if g.sync(context.Background()) {
+			t.Fatal("reported listening on an address that is taken")
+		}
+	}
+	select {
+	case <-errc:
+	default:
+		t.Fatal("a proxy that cannot listen while the backend does must end the scheduler")
+	}
+}
+
+func TestGPUProcessIntervalDefault(t *testing.T) {
+	example, err := os.ReadFile("config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(old, new string) (*Config, error) {
+		t.Helper()
+		text := string(example)
+		for _, line := range []string{"  gpu_process_interval: 1s", old} {
+			i := strings.Index(text, line)
+			if i < 0 {
+				t.Fatalf("config.example.yaml has no line %q", line)
+			}
+			j := i + strings.Index(text[i:], "\n")
+			repl := ""
+			if line == old {
+				repl = new
+			}
+			text = text[:i] + repl + text[j:]
+		}
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig(path)
+	}
+	// A file from before the key existed, with a fast interval shorter than the new default.
+	c, err := load("  fast_health_interval: 2s", "  fast_health_interval: 500ms")
+	if err != nil || c.Scheduling.GPUProcessInterval != 500*time.Millisecond {
+		t.Fatalf("got %v, %v", c, err)
+	}
+	if c, err = load("  fast_health_interval: 2s", "  fast_health_interval: 2s"); err != nil || c.Scheduling.GPUProcessInterval != time.Second {
+		t.Fatalf("got %v, %v", c, err)
+	}
+	// Set by hand and too long: still an error.
+	if _, err = load("  fast_health_interval: 2s", "  fast_health_interval: 500ms\n  gpu_process_interval: 1s"); err == nil {
+		t.Fatal("a gpu_process_interval longer than fast_health_interval must be refused")
 	}
 }
 
