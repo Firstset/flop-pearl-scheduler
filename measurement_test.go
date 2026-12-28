@@ -287,6 +287,7 @@ func TestFaultAndKillSwitchSurviveARestart(t *testing.T) {
 
 	// The restart: a new scheduler, the same file.
 	h2 := newHarness(t, nil)
+	h2.p.killDelay = 50 * time.Millisecond // a slow Docker: stops outlast the calls below
 	h2.o.Persist(loadState(path), save)
 	if s := h2.settle(); s != StateFault {
 		t.Fatalf("got %s after the restart", s)
@@ -295,6 +296,9 @@ func TestFaultAndKillSwitchSurviveARestart(t *testing.T) {
 		t.Fatalf("got %+v", snap)
 	}
 	h2.o.ClearFault()
+	// The stop that the restored fault retried may still be under way: until it has ended the
+	// state keeps reading FAULT.
+	waitFor(t, "the fault to be left", func() bool { h2.o.Tick(); return h2.o.Snapshot().State != StateFault })
 	h2.advance(time.Minute)
 	h2.healthy()
 	h2.settle()
